@@ -1,0 +1,14 @@
+//! `veasna-relay`: a small, access-controlled [iroh](https://github.com/n0-computer/iroh) relay.
+//!
+//! The relay forwards end-to-end encrypted iroh traffic between endpoints that cannot reach each
+//! other directly. It never sees message contents. Access is decided per iroh endpoint ID.
+
+pub mod access;
+pub mod config;
+pub mod health;
+pub mod reload;
+pub mod server;
+
+pub use access::{AccessMode, RelayAccess};
+pub use config::Config;
+pub use server::{RunningRelay, start};

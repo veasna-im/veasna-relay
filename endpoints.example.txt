@@ -1,0 +1,8 @@
+# veasna-relay endpoint list: one iroh endpoint ID per line (64 hex characters or the
+# 52-character base32 form). Text after '#' is a comment. The relay re-reads this file
+# when it changes and on SIGHUP; a file with errors is ignored and the previous list kept.
+#
+# Find a device's or agent's endpoint ID in its app, or normalize one with:
+#   veasna-relay endpoint-id <id>
+#
+# 0000000000000000000000000000000000000000000000000000000000000000   # example: replace me

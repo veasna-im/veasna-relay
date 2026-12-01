@@ -1,0 +1,45 @@
+# veasna-relay example configuration.
+# Copy to /etc/veasna-relay/config.toml and adjust. Every key shown here is optional
+# unless noted; the values shown are the defaults where one exists.
+
+[relay]
+# Plain HTTP listener. Without [tls], the relay itself is served here (fine behind a
+# TLS-terminating reverse proxy). With [tls], it serves the captive-portal probe.
+http_bind = "[::]:80"
+
+# Uncomment to serve HTTPS directly.
+# [tls]
+# cert_mode = "acme"                  # "acme" (Let's Encrypt), "manual" or "reloading"
+# hostnames = ["relay.example.com"]   # required for acme
+# contact = "ops@example.com"         # required for acme
+# acme_production = true              # false = Let's Encrypt staging
+# cert_dir = "/var/lib/veasna-relay/certs"
+# cert_path = "/etc/veasna-relay/tls/fullchain.pem"   # manual / reloading
+# key_path = "/etc/veasna-relay/tls/privkey.pem"      # manual / reloading
+# https_bind = "[::]:443"
+# quic_addr_discovery = true          # UDP 7842, helps clients learn their public address
+# quic_bind = "[::]:7842"
+
+[access]
+# "allowlist": only listed endpoint IDs may use the relay (default).
+# "denylist":  everyone except listed endpoint IDs.
+# "open":      everyone (rate limits are then mandatory).
+mode = "allowlist"
+# One endpoint ID per line (hex or base32), '#' for comments. Reloaded when the file
+# changes and on SIGHUP. A file with errors is ignored and the previous list kept.
+list_file = "/etc/veasna-relay/endpoints.txt"
+# Endpoint IDs can also be listed inline; they are merged with list_file.
+endpoints = []
+reload_interval_secs = 10
+max_connections = 10000              # 0 = unlimited
+max_connections_per_endpoint = 4     # 0 = unlimited
+
+[limits]
+client_rx_bytes_per_second = 2097152 # 2 MiB/s per connection; 0 = unlimited (not in open mode)
+client_rx_max_burst_bytes = 4194304
+key_cache_capacity = 4096
+
+[status]
+enabled = true
+bind = "127.0.0.1:9091"              # GET /healthz (counters only, no endpoint IDs)
+# metrics_bind = "127.0.0.1:9090"    # Prometheus metrics from iroh-relay

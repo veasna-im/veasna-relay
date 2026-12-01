@@ -1,0 +1,19 @@
+# Example: serve HTTPS with Let's Encrypt on relay.example.com.
+# Put config.toml and endpoints.txt in ./config, then: docker compose -f docker-compose.example.yml up -d
+services:
+  veasna-relay:
+    build: .
+    image: veasna-relay:local
+    restart: unless-stopped
+    ports:
+      - "80:80/tcp"
+      - "443:443/tcp"
+      - "7842:7842/udp"
+    volumes:
+      - ./config:/etc/veasna-relay:ro
+      - relay-state:/var/lib/veasna-relay
+    environment:
+      VEASNA_RELAY_LOG: info
+    # Inside the container /healthz must listen on 127.0.0.1:9091 (the default) for HEALTHCHECK.
+volumes:
+  relay-state:
