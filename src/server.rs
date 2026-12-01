@@ -266,10 +266,17 @@ async fn load_cert_config(tls: &TlsSection) -> Result<CertConfig> {
                 Some(url) => AcmeConfig::new(url.clone()),
                 None => AcmeConfig::letsencrypt(tls.acme_production),
             };
-            let contact = tls.contact.clone().unwrap_or_default();
+            let contact: Vec<String> = tls
+                .contact
+                .as_deref()
+                .map(str::trim)
+                .filter(|c| !c.is_empty())
+                .map(|c| format!("mailto:{c}"))
+                .into_iter()
+                .collect();
             let acme = acme
                 .domains(tls.hostnames.clone())
-                .contact(vec![format!("mailto:{}", contact.trim())])
+                .contact(contact)
                 .cache_path(tls.cert_dir.clone());
             CertConfig::LetsEncrypt {
                 acme_config: acme,

@@ -118,3 +118,29 @@ async fn unlisted_endpoint_cannot_be_reached_through_the_relay() {
     server.close().await;
     relay.shutdown().await;
 }
+
+/// Checks a deployed relay end to end. Run with
+/// `VEASNA_RELAY_TEST_URL=https://relay.example.com/ cargo test --test iroh_endpoint -- --ignored`.
+/// The relay must admit two fresh random endpoints (open mode, or a denylist).
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a deployed relay: set VEASNA_RELAY_TEST_URL"]
+async fn deployed_relay_carries_traffic() {
+    let Ok(raw) = std::env::var("VEASNA_RELAY_TEST_URL") else {
+        panic!("set VEASNA_RELAY_TEST_URL");
+    };
+    let url: RelayUrl = raw.parse().expect("relay URL");
+    let server = relay_only_endpoint(SecretKey::generate(), &url, true).await;
+    tokio::time::timeout(Duration::from_secs(20), server.online())
+        .await
+        .expect("server endpoint reached the relay");
+    serve_echo(server.clone());
+    let client = relay_only_endpoint(SecretKey::generate(), &url, false).await;
+    let started = std::time::Instant::now();
+    let reply = dial(&client, &server, &url, Duration::from_secs(20))
+        .await
+        .unwrap();
+    assert_eq!(reply, b"pong:ping");
+    eprintln!("round trip through {url} in {:?}", started.elapsed());
+    client.close().await;
+    server.close().await;
+}

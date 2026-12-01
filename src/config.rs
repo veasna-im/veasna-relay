@@ -83,7 +83,7 @@ pub struct TlsSection {
     /// Host names the certificate is for (ACME needs at least one).
     #[serde(default)]
     pub hostnames: Vec<String>,
-    /// ACME account contact e-mail.
+    /// Optional ACME account contact e-mail (Let's Encrypt no longer requires one).
     pub contact: Option<String>,
     /// Use the production ACME directory (`false` = staging).
     #[serde(default = "yes")]
@@ -289,9 +289,6 @@ impl Config {
                     if tls.hostnames.is_empty() {
                         bail!("tls.cert_mode = \"acme\" needs at least one entry in tls.hostnames");
                     }
-                    if tls.contact.as_deref().unwrap_or("").trim().is_empty() {
-                        bail!("tls.cert_mode = \"acme\" needs tls.contact (an e-mail address)");
-                    }
                 }
                 CertMode::Manual | CertMode::Reloading => {}
             }
@@ -338,10 +335,10 @@ mod tests {
     }
 
     #[test]
-    fn acme_needs_hostname_and_contact() {
+    fn acme_needs_a_hostname_but_no_contact() {
         let base = "[access]\nmode = \"open\"\n[tls]\ncert_mode = \"acme\"\n";
         assert!(Config::from_toml(base).is_err());
-        let ok = format!("{base}hostnames = [\"relay.example.com\"]\ncontact = \"ops@example.com\"\n");
+        let ok = format!("{base}hostnames = [\"relay.example.com\"]\n");
         let cfg = Config::from_toml(&ok).unwrap();
         let tls = cfg.tls.unwrap();
         assert_eq!(tls.https_bind(&cfg.relay).port(), DEFAULT_HTTPS_PORT);

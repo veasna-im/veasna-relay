@@ -11,7 +11,7 @@ http_bind = "[::]:80"
 # [tls]
 # cert_mode = "acme"                  # "acme" (Let's Encrypt), "manual" or "reloading"
 # hostnames = ["relay.example.com"]   # required for acme
-# contact = "ops@example.com"         # required for acme
+# contact = "ops@example.com"         # optional
 # acme_production = true              # false = Let's Encrypt staging
 # cert_dir = "/var/lib/veasna-relay/certs"
 # cert_path = "/etc/veasna-relay/tls/fullchain.pem"   # manual / reloading

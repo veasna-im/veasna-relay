@@ -52,7 +52,7 @@ let ep = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
    (see [`endpoints.example.txt`](endpoints.example.txt)). `veasna-relay endpoint-id <id>`
    checks and normalizes an ID.
 3. Turn on `[tls]` with `cert_mode = "acme"`, your host name (for example `relay.example.com`)
-   and a contact address, or run behind a TLS-terminating reverse proxy that supports
+   (a contact e-mail is optional), or run behind a TLS-terminating reverse proxy that supports
    WebSockets.
 4. Check it: `veasna-relay --config /etc/veasna-relay/config.toml check-config`.
 5. Start it with Docker or systemd (below). Clients use `https://relay.example.com/`.
