@@ -2,32 +2,30 @@
 //!
 //! TLS setup follows the `iroh-relay` server binary (MIT OR Apache-2.0, n0-computer/iroh).
 
-use std::{
-    net::SocketAddr,
-    num::NonZeroU32,
-    path::{Path, PathBuf},
-    sync::Arc,
-    time::Duration,
-};
+use std::{net::SocketAddr, num::NonZeroU32, path::PathBuf, sync::Arc, time::Duration};
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow};
 use iroh_relay::server::{
     self as relay, AcmeConfig, CertConfig, ClientRateLimit, DEFAULT_CERT_RELOAD_INTERVAL, Limits, QuicConfig,
     RelayConfig, Server, ServerConfig, reloading_resolver,
 };
-use rustls_pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use tokio::task::JoinHandle;
 
 use crate::{
     access::{ConnectionCaps, EndpointList, RelayAccess},
+    cert::{load_certs, load_key},
     config::{CertMode, Config, TlsSection},
+    files,
+    front::{self, FrontHandle},
     health::{self, HealthState},
-    reload::{ListSource, ReloadStats, reload_once, spawn_reloader},
+    reload::{ListSource, ReloadStats, initial_load, spawn_reloader},
 };
 
 /// A running relay plus its helpers.
 pub struct RunningRelay {
     server: Server,
+    front: Option<FrontHandle>,
+    file_reloader: Option<JoinHandle<()>>,
     pub access: Arc<RelayAccess>,
     pub reload_stats: Arc<ReloadStats>,
     reloader: Option<JoinHandle<()>>,
@@ -37,12 +35,18 @@ pub struct RunningRelay {
 impl RunningRelay {
     /// Plain HTTP address the relay listens on.
     pub fn http_addr(&self) -> Option<SocketAddr> {
-        self.server.http_addr()
+        match &self.front {
+            Some(f) => f.http_addr(),
+            None => self.server.http_addr(),
+        }
     }
 
     /// HTTPS address, when TLS is on.
     pub fn https_addr(&self) -> Option<SocketAddr> {
-        self.server.https_addr()
+        match &self.front {
+            Some(f) => f.https_addr(),
+            None => self.server.https_addr(),
+        }
     }
 
     /// QUIC address-discovery address, when on.
@@ -53,6 +57,11 @@ impl RunningRelay {
     /// `/healthz` address, when on.
     pub fn health_addr(&self) -> Option<SocketAddr> {
         self.health.as_ref().map(|(a, _)| *a)
+    }
+
+    /// Number of QUIC address-discovery connections accepted by this relay.
+    pub fn qad_connections(&self) -> u64 {
+        self.server.metrics().server.qad_connections.get()
     }
 
     /// Waits until the relay stops by itself (an error) or Ctrl-C / SIGTERM arrives.
@@ -75,6 +84,12 @@ impl RunningRelay {
 
     /// Stops the relay and its helpers.
     pub async fn shutdown(mut self) {
+        if let Some(f) = self.front.take() {
+            f.shutdown();
+        }
+        if let Some(h) = self.file_reloader.take() {
+            h.abort();
+        }
         if let Some(h) = self.reloader.take() {
             h.abort();
         }
@@ -118,14 +133,11 @@ pub async fn start(cfg: &Config) -> Result<RunningRelay> {
     install_crypto_provider();
     cfg.validate()?;
 
-    // Access list: a bad list at start is fatal (unlike a bad reload, which keeps the old one).
-    let source = ListSource {
-        file: cfg.access.list_file.clone(),
-        inline: cfg.access.endpoints.clone(),
-    };
+    // Access list: a bad local list at start is fatal (unlike a bad reload, which keeps the old one).
+    let source = ListSource::from_access(&cfg.access);
     let list = Arc::new(EndpointList::default());
     let reload_stats = Arc::new(ReloadStats::default());
-    let n = reload_once(&source, &list, &reload_stats)?;
+    let (list_cache, n) = initial_load(&source, &list, &reload_stats).await?;
     tracing::info!(mode = %cfg.access.mode, entries = n, "access list loaded");
 
     let access = Arc::new(RelayAccess::new(
@@ -137,15 +149,41 @@ pub async fn start(cfg: &Config) -> Result<RunningRelay> {
         },
     ));
 
-    let server_config = build_server_config(cfg, access.clone()).await?;
-    let server = Server::spawn(server_config)
-        .await
-        .map_err(|e| anyhow!("failed to start relay: {e}"))?;
+    let (server, front, file_reloader) = if cfg.files.enabled {
+        let (store, file_reloader) = files::init_and_spawn(&cfg.files);
+        let front_tls = match &cfg.tls {
+            Some(t) => Some(front::build_front_tls(t).await?),
+            None => None,
+        };
+        let quic_tls_from_front = front_tls.as_ref().map(|(ft, _)| (*ft.server_config).clone());
+        let server_config = build_inner_server_config(cfg, access.clone(), quic_tls_from_front).await?;
+        let server = Server::spawn(server_config)
+            .await
+            .map_err(|e| anyhow!("failed to start inner relay: {e}"))?;
+        let upstream = server
+            .http_addr()
+            .ok_or_else(|| anyhow!("inner relay did not bind an HTTP address"))?;
+        let front = front::spawn(cfg, upstream, store, front_tls).await?;
+        (server, Some(front), file_reloader)
+    } else {
+        let server_config = build_server_config(cfg, access.clone()).await?;
+        let server = Server::spawn(server_config)
+            .await
+            .map_err(|e| anyhow!("failed to start relay: {e}"))?;
+        (server, None, None)
+    };
 
-    if let Some(a) = server.http_addr() {
+    let http_addr = front
+        .as_ref()
+        .map_or_else(|| server.http_addr(), FrontHandle::http_addr);
+    let https_addr = front
+        .as_ref()
+        .map_or_else(|| server.https_addr(), FrontHandle::https_addr);
+
+    if let Some(a) = http_addr {
         tracing::info!("relay HTTP listening on {a}");
     }
-    if let Some(a) = server.https_addr() {
+    if let Some(a) = https_addr {
         tracing::info!("relay HTTPS listening on {a}");
     }
     if let Some(a) = server.quic_addr() {
@@ -154,6 +192,7 @@ pub async fn start(cfg: &Config) -> Result<RunningRelay> {
 
     let reloader = spawn_reloader(
         source,
+        list_cache,
         list,
         reload_stats.clone(),
         Duration::from_secs(cfg.access.reload_interval_secs),
@@ -164,6 +203,7 @@ pub async fn start(cfg: &Config) -> Result<RunningRelay> {
             access: access.clone(),
             reload: reload_stats.clone(),
             tls: cfg.tls.is_some(),
+            quic: server.quic_addr().is_some(),
         };
         let (addr, handle) = health::spawn(cfg.status.bind, state)
             .await
@@ -176,6 +216,8 @@ pub async fn start(cfg: &Config) -> Result<RunningRelay> {
 
     Ok(RunningRelay {
         server,
+        front,
+        file_reloader,
         access,
         reload_stats,
         reloader,
@@ -183,16 +225,87 @@ pub async fn start(cfg: &Config) -> Result<RunningRelay> {
     })
 }
 
+async fn build_inner_server_config(
+    cfg: &Config,
+    access: Arc<RelayAccess>,
+    front_tls_config: Option<rustls::ServerConfig>,
+) -> Result<ServerConfig> {
+    let quic = match cfg.quic_bind() {
+        Some(bind) => {
+            let mut q = QuicConfig::new(bind);
+            q.server_config = match front_tls_config {
+                Some(sc) => Some(sc),
+                None => {
+                    let qcfg = cfg
+                        .quic
+                        .as_ref()
+                        .ok_or_else(|| anyhow!("QUIC enabled without [tls] requires [quic]"))?;
+                    let cert_path = qcfg
+                        .cert_path
+                        .clone()
+                        .ok_or_else(|| anyhow!("quic.cert_path is required without [tls]"))?;
+                    let key_path = qcfg
+                        .key_path
+                        .clone()
+                        .ok_or_else(|| anyhow!("quic.key_path is required without [tls]"))?;
+                    Some(load_quic_tls_config(cert_path, key_path).await?)
+                }
+            };
+            Some(q)
+        }
+        None => None,
+    };
+
+    let mut limits = Limits::default();
+    if let Some(bps) = NonZeroU32::new(cfg.limits.client_rx_bytes_per_second) {
+        let mut rx = ClientRateLimit::new(bps);
+        rx.max_burst_bytes = NonZeroU32::new(cfg.limits.client_rx_max_burst_bytes);
+        limits.client_rx = Some(rx);
+    }
+
+    let mut relay_cfg = RelayConfig::new(SocketAddr::from(([127, 0, 0, 1], 0)));
+    relay_cfg.tls = None;
+    relay_cfg.limits = limits;
+    relay_cfg.key_cache_capacity = Some(cfg.limits.key_cache_capacity);
+    relay_cfg.access = access;
+
+    let mut server_cfg = ServerConfig::default();
+    server_cfg.relay = Some(relay_cfg);
+    server_cfg.quic = quic;
+    server_cfg.metrics_addr = cfg.status.metrics_bind;
+    Ok(server_cfg)
+}
+
 async fn build_server_config(cfg: &Config, access: Arc<RelayAccess>) -> Result<ServerConfig> {
-    let (tls, quic) = match &cfg.tls {
+    let tls = match &cfg.tls {
         Some(t) => {
             let cert = load_cert_config(t).await?;
-            let quic = t
-                .quic_addr_discovery
-                .then(|| QuicConfig::new(t.quic_bind(&cfg.relay)));
-            (Some(relay::TlsConfig::new(t.https_bind(&cfg.relay), cert)), quic)
+            Some(relay::TlsConfig::new(t.https_bind(&cfg.relay), cert))
         }
-        None => (None, None),
+        None => None,
+    };
+
+    let quic = match cfg.quic_bind() {
+        Some(bind) => {
+            let mut q = QuicConfig::new(bind);
+            if cfg.tls.is_none() {
+                let qcfg = cfg
+                    .quic
+                    .as_ref()
+                    .ok_or_else(|| anyhow!("QUIC enabled without [tls] requires [quic]"))?;
+                let cert_path = qcfg
+                    .cert_path
+                    .clone()
+                    .ok_or_else(|| anyhow!("quic.cert_path is required without [tls]"))?;
+                let key_path = qcfg
+                    .key_path
+                    .clone()
+                    .ok_or_else(|| anyhow!("quic.key_path is required without [tls]"))?;
+                q.server_config = Some(load_quic_tls_config(cert_path, key_path).await?);
+            }
+            Some(q)
+        }
+        None => None,
     };
 
     let mut limits = Limits::default();
@@ -215,19 +328,21 @@ async fn build_server_config(cfg: &Config, access: Arc<RelayAccess>) -> Result<S
     Ok(server_cfg)
 }
 
-fn load_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>> {
-    let certs = CertificateDer::pem_file_iter(path)
-        .with_context(|| format!("cannot open certificate {}", path.display()))?
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .with_context(|| format!("cannot read certificates from {}", path.display()))?;
-    if certs.is_empty() {
-        bail!("no certificates in {}", path.display());
-    }
-    Ok(certs)
-}
-
-fn load_key(path: &Path) -> Result<PrivateKeyDer<'static>> {
-    PrivateKeyDer::from_pem_file(path).with_context(|| format!("cannot read private key {}", path.display()))
+async fn load_quic_tls_config(cert_path: PathBuf, key_path: PathBuf) -> Result<rustls::ServerConfig> {
+    let builder =
+        rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .context("TLS 1.3 protocol version")?
+            .with_no_client_auth();
+    let resolver = reloading_resolver(
+        builder.crypto_provider(),
+        cert_path,
+        key_path,
+        DEFAULT_CERT_RELOAD_INTERVAL,
+    )
+    .await
+    .map_err(|e| anyhow!("cannot load QUIC TLS certificate: {e}"))?;
+    Ok(builder.with_cert_resolver(resolver))
 }
 
 async fn load_cert_config(tls: &TlsSection) -> Result<CertConfig> {

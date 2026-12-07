@@ -24,6 +24,12 @@ pub const DEV_HTTP_PORT: u16 = 3340;
 pub const DEFAULT_RX_BYTES_PER_SECOND: u32 = 2 * 1024 * 1024;
 /// Default per-connection receive burst: 4 MiB.
 pub const DEFAULT_RX_BURST_BYTES: u32 = 4 * 1024 * 1024;
+/// Default maximum size for a served discovery JSON file: 256 KiB.
+pub const DEFAULT_MAX_FILE_BYTES: usize = 256 * 1024;
+/// Default timeout for fetching `access.list_url`: 10 seconds.
+pub const DEFAULT_LIST_URL_TIMEOUT_SECS: u64 = 10;
+/// Default maximum size for `access.list_url` response body: 1 MiB.
+pub const DEFAULT_LIST_URL_MAX_BYTES: usize = 1024 * 1024;
 
 /// Whole configuration file.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -32,6 +38,9 @@ pub struct Config {
     #[serde(default)]
     pub relay: RelaySection,
     pub tls: Option<TlsSection>,
+    pub quic: Option<QuicSection>,
+    #[serde(default)]
+    pub files: FilesSection,
     #[serde(default)]
     pub access: AccessSection,
     #[serde(default)]
@@ -136,6 +145,79 @@ impl TlsSection {
     }
 }
 
+/// `[quic]` — QUIC address discovery (UDP 7842), usable with or without `[tls]`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuicSection {
+    /// Enable the QUIC address-discovery server.
+    #[serde(default)]
+    pub enabled: bool,
+    /// UDP listen address. Defaults to `[::]:7842`.
+    #[serde(default = "default_quic_bind")]
+    pub bind: SocketAddr,
+    /// PEM certificate chain path (used when `[tls]` is absent).
+    pub cert_path: Option<PathBuf>,
+    /// PEM private key path (used when `[tls]` is absent).
+    pub key_path: Option<PathBuf>,
+    /// Optional hostnames the certificate must cover (checked by `check-config`).
+    #[serde(default)]
+    pub hostnames: Vec<String>,
+}
+
+impl Default for QuicSection {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            bind: default_quic_bind(),
+            cert_path: None,
+            key_path: None,
+            hostnames: Vec::new(),
+        }
+    }
+}
+
+fn default_quic_bind() -> SocketAddr {
+    (Ipv6Addr::UNSPECIFIED, DEFAULT_QUIC_PORT).into()
+}
+
+/// `[files]` — optional static JSON discovery files served by the relay itself.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FilesSection {
+    /// Enable serving discovery files (default `false`).
+    #[serde(default)]
+    pub enabled: bool,
+    /// Served at `GET /relays.json` if the file exists and is valid JSON.
+    pub relays_json: Option<PathBuf>,
+    /// Served at `GET /announcements.json` if the file exists and is valid JSON.
+    pub announcements_json: Option<PathBuf>,
+    /// Served at `GET /imcloud/v1/caps` if the file exists and is valid JSON.
+    pub caps_json: Option<PathBuf>,
+    /// How often to check files for changes, in seconds (0 = only on SIGHUP).
+    #[serde(default = "default_reload_secs")]
+    pub reload_interval_secs: u64,
+    /// Maximum allowed size of each file in bytes.
+    #[serde(default = "default_max_file_bytes")]
+    pub max_file_bytes: usize,
+}
+
+impl Default for FilesSection {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            relays_json: None,
+            announcements_json: None,
+            caps_json: None,
+            reload_interval_secs: default_reload_secs(),
+            max_file_bytes: default_max_file_bytes(),
+        }
+    }
+}
+
+fn default_max_file_bytes() -> usize {
+    DEFAULT_MAX_FILE_BYTES
+}
+
 /// `[access]`
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -145,10 +227,22 @@ pub struct AccessSection {
     pub mode: AccessMode,
     /// File with one endpoint ID per line; reloaded on change and on SIGHUP.
     pub list_file: Option<PathBuf>,
-    /// Endpoint IDs listed inline (merged with `list_file`).
+    /// Directory of `*.txt` endpoint list files, merged with `list_file` and `endpoints`.
+    pub list_dir: Option<PathBuf>,
+    /// Optional HTTPS URL returning an endpoint list in the same text format.
+    pub list_url: Option<String>,
+    /// Optional 64-hex Ed25519 public key used to verify `X-Signature` on `list_url` responses.
+    pub list_url_pubkey: Option<String>,
+    /// Timeout for `list_url` requests, in seconds.
+    #[serde(default = "default_list_url_timeout_secs")]
+    pub list_url_timeout_secs: u64,
+    /// Maximum response size for `list_url`, in bytes.
+    #[serde(default = "default_list_url_max_bytes")]
+    pub list_url_max_bytes: usize,
+    /// Endpoint IDs listed inline (merged with `list_file`, `list_dir`, and `list_url`).
     #[serde(default)]
     pub endpoints: Vec<String>,
-    /// How often to check `list_file` for changes, in seconds (0 = only on SIGHUP).
+    /// How often to check list sources for changes, in seconds (0 = only on SIGHUP).
     #[serde(default = "default_reload_secs")]
     pub reload_interval_secs: u64,
     /// Maximum concurrent relay connections in total (0 = unlimited).
@@ -164,12 +258,24 @@ impl Default for AccessSection {
         Self {
             mode: AccessMode::default(),
             list_file: None,
+            list_dir: None,
+            list_url: None,
+            list_url_pubkey: None,
+            list_url_timeout_secs: default_list_url_timeout_secs(),
+            list_url_max_bytes: default_list_url_max_bytes(),
             endpoints: Vec::new(),
             reload_interval_secs: default_reload_secs(),
             max_connections: default_max_connections(),
             max_connections_per_endpoint: default_max_per_endpoint(),
         }
     }
+}
+
+fn default_list_url_timeout_secs() -> u64 {
+    DEFAULT_LIST_URL_TIMEOUT_SECS
+}
+fn default_list_url_max_bytes() -> usize {
+    DEFAULT_LIST_URL_MAX_BYTES
 }
 
 fn default_reload_secs() -> u64 {
@@ -267,6 +373,27 @@ impl Config {
         cfg
     }
 
+    /// Whether QUIC address discovery is enabled (combining `[quic]` and `[tls].quic_addr_discovery`).
+    pub fn quic_enabled(&self) -> bool {
+        match (&self.quic, &self.tls) {
+            (Some(q), _) => q.enabled,
+            (None, Some(t)) => t.quic_addr_discovery,
+            (None, None) => false,
+        }
+    }
+
+    /// Effective QUIC bind address when QUIC address discovery is enabled.
+    pub fn quic_bind(&self) -> Option<SocketAddr> {
+        if !self.quic_enabled() {
+            return None;
+        }
+        match (&self.quic, &self.tls) {
+            (Some(q), _) => Some(q.bind),
+            (None, Some(t)) => Some(t.quic_bind(&self.relay)),
+            (None, None) => None,
+        }
+    }
+
     /// Checks settings that serde cannot.
     pub fn validate(&self) -> Result<()> {
         if self.access.mode == AccessMode::Open && self.limits.client_rx_bytes_per_second == 0 {
@@ -274,11 +401,19 @@ impl Config {
         }
         if self.access.mode == AccessMode::Allowlist
             && self.access.list_file.is_none()
+            && self.access.list_dir.is_none()
+            && self.access.list_url.is_none()
             && self.access.endpoints.is_empty()
         {
             bail!(
-                "access.mode = \"allowlist\" needs access.list_file or access.endpoints (or use mode = \"open\")"
+                "access.mode = \"allowlist\" needs access.list_file, access.list_dir, access.list_url, or access.endpoints (or use mode = \"open\")"
             );
+        }
+        if let Some(url) = &self.access.list_url {
+            validate_list_url(url)?;
+        }
+        if let Some(pk) = &self.access.list_url_pubkey {
+            crate::reload::parse_verifying_key(pk).context("invalid access.list_url_pubkey")?;
         }
         if self.limits.client_rx_bytes_per_second == 0 && self.limits.client_rx_max_burst_bytes != 0 {
             bail!("limits.client_rx_max_burst_bytes needs limits.client_rx_bytes_per_second");
@@ -292,11 +427,39 @@ impl Config {
                 }
                 CertMode::Manual | CertMode::Reloading => {}
             }
-            if tls.https_bind(&self.relay) == self.relay.http_bind {
+            if tls.https_bind(&self.relay) == self.relay.http_bind && self.relay.http_bind.port() != 0 {
                 bail!("tls.https_bind must differ from relay.http_bind");
             }
         }
+        if self.quic_enabled() && self.tls.is_none() {
+            let q = self
+                .quic
+                .as_ref()
+                .expect("quic_enabled without tls requires [quic]");
+            if q.cert_path.is_none() || q.key_path.is_none() {
+                bail!("quic.enabled = true without [tls] needs quic.cert_path and quic.key_path");
+            }
+        }
         Ok(())
+    }
+}
+
+fn validate_list_url(raw: &str) -> Result<()> {
+    let parsed = reqwest::Url::parse(raw).with_context(|| format!("invalid access.list_url {raw:?}"))?;
+    match parsed.scheme() {
+        "https" => Ok(()),
+        "http" => {
+            let is_loopback = matches!(
+                parsed.host_str(),
+                Some("127.0.0.1" | "::1" | "[::1]" | "localhost")
+            );
+            if is_loopback {
+                Ok(())
+            } else {
+                bail!("access.list_url must use https:// (plain http:// is only allowed for loopback)");
+            }
+        }
+        other => bail!("access.list_url has unsupported scheme {other:?} (use https://)"),
     }
 }
 
@@ -354,5 +517,34 @@ mod tests {
     #[test]
     fn dev_config_is_valid() {
         Config::dev().validate().unwrap();
+    }
+
+    #[test]
+    fn standalone_quic_requires_cert_and_key() {
+        let missing = "[access]\nmode = \"open\"\n[quic]\nenabled = true\n";
+        let err = Config::from_toml(missing).unwrap_err().to_string();
+        assert!(err.contains("cert_path"), "{err}");
+
+        let ok = "[access]\nmode = \"open\"\n[quic]\nenabled = true\ncert_path = \"/tmp/c.pem\"\nkey_path = \"/tmp/k.pem\"\n";
+        let cfg = Config::from_toml(ok).unwrap();
+        assert!(cfg.quic_enabled());
+        assert_eq!(cfg.quic_bind().unwrap().port(), DEFAULT_QUIC_PORT);
+    }
+
+    #[test]
+    fn tls_quic_addr_discovery_alias_still_works() {
+        let on = "[access]\nmode = \"open\"\n[tls]\ncert_mode = \"manual\"\n";
+        let cfg = Config::from_toml(on).unwrap();
+        assert!(cfg.quic_enabled());
+
+        let off = "[access]\nmode = \"open\"\n[tls]\ncert_mode = \"manual\"\nquic_addr_discovery = false\n";
+        let cfg = Config::from_toml(off).unwrap();
+        assert!(!cfg.quic_enabled());
+
+        // Top-level [quic] overrides [tls].quic_addr_discovery.
+        let override_off =
+            "[access]\nmode = \"open\"\n[tls]\ncert_mode = \"manual\"\n[quic]\nenabled = false\n";
+        let cfg = Config::from_toml(override_off).unwrap();
+        assert!(!cfg.quic_enabled());
     }
 }

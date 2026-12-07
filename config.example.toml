@@ -17,8 +17,27 @@ http_bind = "[::]:80"
 # cert_path = "/etc/veasna-relay/tls/fullchain.pem"   # manual / reloading
 # key_path = "/etc/veasna-relay/tls/privkey.pem"      # manual / reloading
 # https_bind = "[::]:443"
-# quic_addr_discovery = true          # UDP 7842, helps clients learn their public address
+# quic_addr_discovery = true          # backwards-compatible alias for [quic] when [tls] is set
 # quic_bind = "[::]:7842"
+
+# Standalone QUIC address discovery (UDP 7842). Works both with [tls] (reusing its cert)
+# and without [tls] (for relays behind nginx/Caddy using certbot certificates).
+# [quic]
+# enabled = true
+# bind = "[::]:7842"
+# cert_path = "/etc/letsencrypt/live/relay.example.com/fullchain.pem"  # required without [tls]
+# key_path = "/etc/letsencrypt/live/relay.example.com/privkey.pem"     # required without [tls]
+# hostnames = ["relay.example.com"]                                    # checked by check-config
+
+# Optional ImCloud discovery JSON files served by the relay itself (when not fronted by nginx).
+# Files are served as opaque JSON bytes with CORS, ETag/304 and hot-reload. Missing files return 404.
+# [files]
+# enabled = false
+# relays_json = "/etc/veasna-relay/relays.json"               # GET /relays.json
+# announcements_json = "/etc/veasna-relay/announcements.json" # GET /announcements.json
+# caps_json = "/etc/veasna-relay/caps.json"                   # GET /imcloud/v1/caps
+# reload_interval_secs = 10
+# max_file_bytes = 262144
 
 [access]
 # "allowlist": only listed endpoint IDs may use the relay (default).
@@ -28,7 +47,17 @@ mode = "allowlist"
 # One endpoint ID per line (hex or base32), '#' for comments. Reloaded when the file
 # changes and on SIGHUP. A file with errors is ignored and the previous list kept.
 list_file = "/etc/veasna-relay/endpoints.txt"
-# Endpoint IDs can also be listed inline; they are merged with list_file.
+# Optional directory of *.txt files (e.g. written by local ImCloud agents), merged with
+# list_file and endpoints. Each file keeps its own last good copy on error.
+# list_dir = "/etc/veasna-relay/endpoints.d"
+# Optional HTTPS URL returning the same text format (plain http:// is only allowed on loopback).
+# list_url = "https://agent.example.com/relay-endpoints"
+# Optional 64-hex Ed25519 public key; when set, requires a valid X-Signature header over
+# "veasna-relay-endpoints-v1\0" || body.
+# list_url_pubkey = ""
+# list_url_timeout_secs = 10
+# list_url_max_bytes = 1048576
+# Endpoint IDs can also be listed inline; they are merged with the other sources.
 endpoints = []
 reload_interval_secs = 10
 max_connections = 10000              # 0 = unlimited

@@ -7,6 +7,7 @@ After=network-online.target
 [Service]
 Type=simple
 ExecStart=/usr/local/bin/veasna-relay --config /etc/veasna-relay/config.toml
+# SIGHUP reloads endpoint lists (list_file, list_dir, list_url) and [files] discovery JSONs.
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=2s
@@ -14,6 +15,8 @@ RestartSec=2s
 DynamicUser=yes
 StateDirectory=veasna-relay
 ConfigurationDirectory=veasna-relay
+# If using [quic] or [tls] with certbot certificates under /etc/letsencrypt, grant read access
+# via a systemd drop-in (e.g. ReadOnlyPaths=/etc/letsencrypt and appropriate group/permissions).
 # Ports 80/443 without root.
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
