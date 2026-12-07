@@ -1,5 +1,10 @@
 # Example: serve HTTPS with Let's Encrypt on relay.example.com.
-# Put config.toml and endpoints.txt in ./config, then: docker compose -f docker-compose.example.yml up -d
+# Put config.toml and endpoints.txt in ./config, then:
+#   docker compose -f docker-compose.example.yml up -d
+#
+# To also run an optional iroh-dns-server (pkarr address server) on loopback for
+# reverse-proxying at https://HOST/pkarr, place iroh-dns-server.toml in ./config and run:
+#   docker compose -f docker-compose.example.yml --profile dns up -d
 services:
   veasna-relay:
     build: .
@@ -15,5 +20,24 @@ services:
     environment:
       VEASNA_RELAY_LOG: info
     # Inside the container /healthz must listen on 127.0.0.1:9091 (the default) for HEALTHCHECK.
+
+  # Optional address server (iroh-dns-server 1.6.0) kept off by default via Compose profiles.
+  # Binds pkarr HTTP on host loopback (127.0.0.1:8053) for nginx/Caddy to expose at /pkarr.
+  # See README.md "Running an address server next to the relay" for the matching
+  # iroh-dns-server.toml (4 KiB body cap, rate_limit = "smart") and proxy snippets.
+  iroh-dns-server:
+    profiles: ["dns"]
+    image: n0computer/iroh-dns-server:v1.6.0
+    restart: unless-stopped
+    command: ["--config", "/etc/iroh-dns-server/config.toml"]
+    ports:
+      - "127.0.0.1:8053:8053/tcp"
+    volumes:
+      - ./config/iroh-dns-server.toml:/etc/iroh-dns-server/config.toml:ro
+      - dns-state:/var/lib/iroh-dns-server
+    environment:
+      RUST_LOG: info
+
 volumes:
   relay-state:
+  dns-state:

@@ -6,7 +6,28 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-07
+
 ### Added
+- Standalone `[quic]` configuration section for QUIC address discovery (UDP 7842) that works
+  both with `[tls]` (reusing its certificate) and without `[tls]` (loading and hot-reloading
+  external PEM certificates such as certbot's via `reloading_resolver`). `[tls].quic_addr_discovery`
+  remains supported as a backwards-compatible alias.
+- `check-config` now validates TLS/QUIC certificates (presence, key match, TLS 1.3 support,
+  server-auth EKU, validity window, and configured `hostnames` SAN coverage).
+- `/healthz` now reports `quic: true/false` and per-source endpoint list counts (`list.sources`,
+  counts only — never endpoint IDs or file paths).
+- Optional `[files]` section to serve ImCloud's discovery JSON files (`/relays.json`,
+  `/announcements.json`, `/imcloud/v1/caps`) directly from memory with `Content-Type: application/json`,
+  `Access-Control-Allow-Origin: *`, `Cache-Control: max-age=300`, `ETag` / `If-None-Match` (304),
+  hot-reload on change and `SIGHUP`, and last-good-copy fallback via a front HTTP/HTTPS router
+  that preserves `/relay` WebSocket upgrades, `/ping`, `/generate_204`, and ACME TLS-ALPN-01.
+- Multi-source endpoint lists: `access.list_dir` (merges all `*.txt` files with per-file
+  last-good-copy fallback and drops removed files) and optional `access.list_url` (periodic
+  HTTP(S) fetch with timeout, size cap, last-good-copy fallback, and optional Ed25519
+  `X-Signature` verification via `access.list_url_pubkey`).
+- Optional `iroh-dns-server` 1.6.0 service (`--profile dns`) in `docker-compose.example.yml`,
+  plus nginx/Caddy `/pkarr` and discovery-file reverse-proxy documentation in `README.md`.
 - Opt-in test `deployed_relay_carries_traffic` checks a deployed relay end to end (`VEASNA_RELAY_TEST_URL`).
 
 ### Changed

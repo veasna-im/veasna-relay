@@ -12,15 +12,21 @@ their IP addresses and how much traffic they send. `veasna-relay` wraps the upst
 - **Access control by endpoint ID.** Allowlist (default), denylist, or open. Clients are
   identified by the Ed25519 key they prove in the relay handshake, so any iroh client works
   with no tokens or extra setup.
-- **Hot-reloaded endpoint list.** It's a plain text file that is re-read when it changes and on
-  `SIGHUP`. A broken file is ignored and the last good list kept, so a typo can't open
-  the relay or lock everyone out.
+- **Hot-reloaded multi-source endpoint lists.** Merge a single file (`list_file`), a directory
+  of `*.txt` files (`list_dir`), inline entries (`endpoints`), and an optional signed HTTPS URL
+  (`list_url`). Re-read on change and on `SIGHUP`. Each source keeps its own last good copy on
+  error, so a typo in one file can neither open the relay up nor drop the other sources.
 - **Connection caps and rate limits.** You can set a total cap, a per-endpoint cap and a
   per-connection receive rate. Rate limits are mandatory in open mode.
-- **TLS.** Let's Encrypt (ACME), a fixed certificate, or a certificate that a separate renewer
-  (such as certbot) updates on disk. Optionally runs QUIC address discovery.
-- **`/healthz`.** It reports counters only, never endpoint IDs, and binds to localhost by default.
-  Optional Prometheus metrics come from iroh-relay.
+- **TLS and standalone QUIC address discovery.** Let's Encrypt (ACME), a fixed certificate, or
+  a certificate that a separate renewer (such as certbot) updates on disk. QUIC address
+  discovery (UDP 7842) can run both with `[tls]` and standalone behind a reverse proxy.
+- **Optional discovery files (`[files]`).** Serve ImCloud's pre-signed `relays.json`,
+  `announcements.json`, and `caps.json` (`/imcloud/v1/caps`) as opaque JSON bytes with CORS,
+  `ETag`/`If-None-Match` (304) and hot-reload. The relay never signs or verifies them.
+- **`/healthz`.** Reports counters only (including `tls`, `quic`, and per-source list counts),
+  never endpoint IDs, and binds to localhost by default. Optional Prometheus metrics come from
+  iroh-relay.
 - **Packaging.** A distroless Docker image, a hardened systemd unit and a single static-ish binary.
 
 It speaks the standard iroh 1.5 relay protocol: clients add its URL to their relay map like
@@ -49,16 +55,184 @@ let ep = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
 
 1. Copy [`config.example.toml`](config.example.toml) to `/etc/veasna-relay/config.toml`.
 2. Put the endpoint IDs allowed to use the relay in `/etc/veasna-relay/endpoints.txt`
-   (see [`endpoints.example.txt`](endpoints.example.txt)). `veasna-relay endpoint-id <id>`
-   checks and normalizes an ID.
-3. Turn on `[tls]` with `cert_mode = "acme"`, your host name (for example `relay.example.com`)
-   (a contact e-mail is optional), or run behind a TLS-terminating reverse proxy that supports
-   WebSockets.
+   (see [`endpoints.example.txt`](endpoints.example.txt)), or point `access.list_dir` at a
+   directory where local agents write `*.txt` files. `veasna-relay endpoint-id <id>` checks
+   and normalizes an ID.
+3. Choose a deployment layout below: **relay-owned TLS** or **reverse-proxy fronted** (nginx / Caddy).
 4. Check it: `veasna-relay --config /etc/veasna-relay/config.toml check-config`.
-5. Start it with Docker or systemd (below). Clients use `https://relay.example.com/`.
+   `check-config` also verifies TLS/QUIC certificates (presence, key match, TLS 1.3 support, and
+   that the certificate covers any configured `hostnames`).
+5. Start it with Docker or systemd (below). ImCloud clients use `https://relay.example.com/relay`.
 
-Open these ports: `80/tcp` (HTTP, captive-portal probe, ACME), `443/tcp` (HTTPS) and, with
-QUIC address discovery, `7842/udp`.
+Open these firewall ports: `80/tcp` (HTTP, captive-portal probe), `443/tcp` (HTTPS) and, with
+QUIC address discovery, **`7842/udp`**.
+
+> **Note on QUIC address discovery (QAD):** Clients must be told the relay's QUIC port in their
+> relay config (for example `RelayConfig::new(url, Some(RelayQuicConfig::new(7842)))`) to use
+> QAD. ImCloud configures this on its side.
+
+### Layout 1: Relay-owned TLS with `[files]`
+
+`veasna-relay` owns ports `80/tcp`, `443/tcp`, and `7842/udp` directly:
+
+```toml
+[relay]
+http_bind = "[::]:80"
+
+[tls]
+cert_mode = "acme"
+hostnames = ["relay.example.com"]
+cert_dir = "/var/lib/veasna-relay/certs"
+
+[quic]
+enabled = true
+bind = "[::]:7842"
+
+[files]
+enabled = true
+relays_json = "/etc/veasna-relay/relays.json"
+announcements_json = "/etc/veasna-relay/announcements.json"
+caps_json = "/etc/veasna-relay/caps.json"
+
+[access]
+mode = "allowlist"
+list_file = "/etc/veasna-relay/endpoints.txt"
+list_dir = "/etc/veasna-relay/endpoints.d"
+```
+
+When `[files] enabled = true`, `veasna-relay` runs a small front HTTP/HTTPS router that serves
+`/relays.json`, `/announcements.json`, and `/imcloud/v1/caps` from memory (with
+`Content-Type: application/json`, `Access-Control-Allow-Origin: *`, `Cache-Control: max-age=300`,
+and `ETag` / `If-None-Match` 304) and proxies `/relay` (including WebSocket upgrades), `/ping`,
+and `/generate_204` to the inner `iroh-relay` on loopback. ACME TLS-ALPN-01 continues to work.
+
+### Layout 2: Behind nginx (or Caddy) with standalone QUIC address discovery
+
+When nginx terminates TLS on `443/tcp` using certbot certificates, `veasna-relay` listens on
+loopback HTTP for `/relay` and `/ping` **and** runs standalone QUIC address discovery directly on
+`7842/udp` using the same certbot PEM files (reloaded automatically when certbot renews in place):
+
+```toml
+# /etc/veasna-relay/config.toml
+[relay]
+http_bind = "127.0.0.1:3340"
+
+[quic]
+enabled = true
+bind = "[::]:7842"
+cert_path = "/etc/letsencrypt/live/relay.example.com/fullchain.pem"
+key_path = "/etc/letsencrypt/live/relay.example.com/privkey.pem"
+hostnames = ["relay.example.com"]
+
+[access]
+mode = "allowlist"
+list_file = "/etc/veasna-relay/endpoints.txt"
+list_dir = "/etc/veasna-relay/endpoints.d"
+```
+
+Matching nginx server block (forwards only `= /relay` and `= /ping`, serves the discovery JSON
+files directly, and exposes `/pkarr` if an address server runs alongside):
+
+```nginx
+server {
+    listen 443 ssl http2;
+    listen [::]:443 ssl http2;
+    server_name relay.example.com;
+
+    ssl_certificate     /etc/letsencrypt/live/relay.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/relay.example.com/privkey.pem;
+
+    location = /relay {
+        proxy_pass http://127.0.0.1:3340;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host $host;
+        proxy_read_timeout 3600s;
+    }
+
+    location = /ping {
+        proxy_pass http://127.0.0.1:3340;
+        proxy_set_header Host $host;
+    }
+
+    location = /relays.json {
+        alias /etc/veasna-relay/relays.json;
+        default_type application/json;
+        add_header Access-Control-Allow-Origin *;
+        add_header Cache-Control "max-age=300";
+    }
+
+    location = /announcements.json {
+        alias /etc/veasna-relay/announcements.json;
+        default_type application/json;
+        add_header Access-Control-Allow-Origin *;
+        add_header Cache-Control "max-age=300";
+    }
+
+    location = /imcloud/v1/caps {
+        alias /etc/veasna-relay/caps.json;
+        default_type application/json;
+        add_header Access-Control-Allow-Origin *;
+        add_header Cache-Control "max-age=300";
+    }
+}
+```
+
+### Running an address server next to the relay
+
+ImCloud runs an external [`iroh-dns-server`](https://github.com/n0-computer/iroh-dns-server)
+(1.6.0) next to the relay at `https://HOST/pkarr`. It is **not** embedded in `veasna-relay`.
+
+`docker-compose.example.yml` includes an optional `iroh-dns-server` service behind the `dns`
+profile (`docker compose -f docker-compose.example.yml --profile dns up -d`). Configure it to
+bind pkarr HTTP on loopback only, cap request bodies at 4 KiB, and enable `smart` rate limiting:
+
+```toml
+# ./config/iroh-dns-server.toml
+[http]
+bind_addr = "0.0.0.0:8053"   # published on host as 127.0.0.1:8053 only
+
+[pkarr_put_rate_limit]
+# Smart per-client rate limiting for pkarr PUT requests.
+strategy = "smart"
+
+[pkarr]
+max_body_size = 4096         # 4 KiB request body cap
+```
+
+Reverse-proxy `/pkarr` on the same host:
+
+**nginx:**
+
+```nginx
+location /pkarr/ {
+    proxy_pass http://127.0.0.1:8053/pkarr/;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    client_max_body_size 4k;
+}
+```
+
+**Caddy:**
+
+```caddy
+relay.example.com {
+    handle /relay {
+        reverse_proxy 127.0.0.1:3340
+    }
+    handle /ping {
+        reverse_proxy 127.0.0.1:3340
+    }
+    handle /pkarr/* {
+        request_body {
+            max_size 4KB
+        }
+        reverse_proxy 127.0.0.1:8053
+    }
+}
+```
 
 ### Docker
 
@@ -80,7 +254,7 @@ non-root user and has a built-in `HEALTHCHECK` (`veasna-relay healthcheck`).
 sudo install -m 0755 target/release/veasna-relay /usr/local/bin/
 sudo install -m 0644 packaging/systemd/veasna-relay.service /etc/systemd/system/
 sudo systemctl enable --now veasna-relay
-sudo systemctl reload veasna-relay   # re-read the endpoint list now
+sudo systemctl reload veasna-relay   # re-read endpoint lists and discovery files now
 ```
 
 ## Configuration
@@ -91,16 +265,41 @@ Every key is documented in [`config.example.toml`](config.example.toml). The ess
 | --- | --- | --- |
 | `relay.http_bind` | `[::]:80` | Plain HTTP listener (the relay itself when `[tls]` is off) |
 | `tls.cert_mode` | — | `acme`, `manual` or `reloading` |
+| `quic.enabled` | `false` | Standalone QUIC address discovery (also enabled by `[tls].quic_addr_discovery`) |
+| `quic.bind` | `[::]:7842` | QUIC UDP listen address |
+| `quic.cert_path` / `key_path` | — | PEM certificate and key for QUIC when `[tls]` is absent (hot-reloaded) |
+| `files.enabled` | `false` | Serve `/relays.json`, `/announcements.json`, `/imcloud/v1/caps` from memory |
 | `access.mode` | `allowlist` | `allowlist`, `denylist` or `open` |
 | `access.list_file` | — | Endpoint list file, hot-reloaded |
+| `access.list_dir` | — | Directory of `*.txt` endpoint list files, merged with per-file fallback |
+| `access.list_url` | — | Optional HTTPS URL returning an endpoint list (`http://` allowed on loopback only) |
+| `access.list_url_pubkey` | — | Optional 64-hex Ed25519 verifying key for `X-Signature` on `list_url` |
 | `access.max_connections` | `10000` | Concurrent connections in total (`0` = unlimited) |
 | `access.max_connections_per_endpoint` | `4` | Concurrent connections per endpoint ID |
 | `limits.client_rx_bytes_per_second` | 2 MiB/s | Per-connection receive rate |
-| `status.bind` | `127.0.0.1:9091` | `GET /healthz` |
+| `status.bind` | `127.0.0.1:9091` | `GET /healthz` (counters only) |
 | `status.metrics_bind` | off | Prometheus metrics |
 
 Environment: `VEASNA_RELAY_CONFIG` (config path), `VEASNA_RELAY_LOG` (log filter, for example
 `debug`), `VEASNA_RELAY_LOG_JSON=true` (JSON logs).
+
+### `access.list_url` agent contract
+
+When `access.list_url` is set, `veasna-relay` periodically issues `GET <list_url>` (subject to
+`list_url_timeout_secs` and `list_url_max_bytes`):
+
+- **Response body:** UTF-8 text in the same format as `endpoints.txt` (`#` comments, blank lines
+  ignored, one 64-hex or 52-base32 endpoint ID per line).
+- **Signature (when `access.list_url_pubkey` is set):** `access.list_url_pubkey` is a 64-character
+  hex Ed25519 public key. The response **must** include an `X-Signature` header containing a
+  128-character hex detached Ed25519 signature over the exact byte sequence:
+
+  ```text
+  "veasna-relay-endpoints-v1\0" || response_body_bytes
+  ```
+
+- Any HTTP error, timeout, oversized body, missing/invalid signature, or parse error is logged
+  and ignored; the relay keeps the last good copy from `list_url`.
 
 ### What access control can and can't do
 
@@ -119,6 +318,7 @@ Environment: `VEASNA_RELAY_CONFIG` (config path), `VEASNA_RELAY_LOG` (log filter
 cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
 cargo test
+cargo deny check
 ```
 
 The tests start the relay on localhost and connect real iroh relay clients and iroh 1.5

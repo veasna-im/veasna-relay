@@ -4,7 +4,10 @@
 //! other directly. It never sees message contents. Access is decided per iroh endpoint ID.
 
 pub mod access;
+pub mod cert;
 pub mod config;
+pub mod files;
+pub mod front;
 pub mod health;
 pub mod reload;
 pub mod server;

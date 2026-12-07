@@ -100,14 +100,14 @@ fn run(cli: Cli) -> Result<()> {
         Some(Command::Healthcheck { addr }) => healthcheck(addr),
         Some(Command::CheckConfig) => {
             let cfg = load_config(&cli)?;
-            let source = veasna_relay::reload::ListSource {
-                file: cfg.access.list_file.clone(),
-                inline: cfg.access.endpoints.clone(),
-            };
+            veasna_relay::cert::check_config_certs(&cfg)?;
+            veasna_relay::files::check_config_files(&cfg.files)?;
+            let source = veasna_relay::reload::ListSource::from_access(&cfg.access);
             let n = source.load()?.len();
             println!(
-                "config OK: access mode {}, {n} listed endpoint(s)",
-                cfg.access.mode
+                "config OK: access mode {}, {n} local listed endpoint(s), quic {}",
+                cfg.access.mode,
+                if cfg.quic_enabled() { "on" } else { "off" }
             );
             Ok(())
         }

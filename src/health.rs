@@ -28,6 +28,7 @@ pub struct HealthState {
     pub access: Arc<RelayAccess>,
     pub reload: Arc<ReloadStats>,
     pub tls: bool,
+    pub quic: bool,
 }
 
 #[derive(Serialize)]
@@ -35,6 +36,7 @@ struct Health {
     status: &'static str,
     version: &'static str,
     tls: bool,
+    quic: bool,
     access: AccessStats,
     list: ReloadSnapshot,
 }
@@ -45,6 +47,7 @@ impl HealthState {
             status: "ok",
             version: env!("CARGO_PKG_VERSION"),
             tls: self.tls,
+            quic: self.quic,
             access: self.access.stats(),
             list: self.reload.snapshot(),
         };
