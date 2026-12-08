@@ -28,7 +28,7 @@ use tokio::{
     task::JoinHandle,
 };
 use veasna_mailbox::{
-    Mailboxes, PutOutcome, hex as mhex,
+    Mailboxes, PutOutcome, Refusal, hex as mhex,
     proto::{self, MailItem, MailboxFrame, PutItem},
     stamp::SeedSigner,
 };
@@ -400,10 +400,13 @@ impl MailboxService {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn register(
         &self,
         cert: &str,
         sig: &str,
+        pq_key: &str,
+        pq_sig: &str,
         passes: Option<&[String]>,
         visitor: bool,
         challenge: &[u8; 32],
@@ -417,10 +420,24 @@ impl MailboxService {
         if !veasna_mailbox::ed::verify(&c.device_sign_pub, &msg, &sig) {
             return Err("bad signature");
         }
+        // Optional ML-DSA-65 signature (ImCloud Issue #230): checked when sent, pinned per device.
+        let pq = if pq_key.trim().is_empty() {
+            None
+        } else {
+            let pk = mhex::decode(pq_key.trim()).ok_or("bad post-quantum key")?;
+            let s = mhex::decode(pq_sig.trim()).ok_or("bad post-quantum signature")?;
+            if !veasna_mailbox::pq::verify(&pk, &msg, veasna_mailbox::pq::REGISTER_CTX, &s) {
+                return Err("bad post-quantum signature");
+            }
+            Some(pq_key.trim())
+        };
         let r = self
             .lock()
-            .register(&c, passes, visitor || self.assist, now)
-            .map_err(|_| "this relay holds as many mailboxes as it can")?;
+            .register_pq(&c, pq, passes, visitor || self.assist, now)
+            .map_err(|e| match e {
+                Refusal::PostQuantum => "this device registered with a post-quantum key before; sign with it",
+                _ => "this relay holds as many mailboxes as it can",
+            })?;
         Ok(MailboxFrame::Registered {
             mailbox: r.mailbox_hex,
             root: r.root_pub_hex,
@@ -574,7 +591,17 @@ async fn serve_session(
                         sig,
                         passes,
                         visitor,
-                    } => match mb.register(&cert, &sig, passes.as_deref(), visitor, &challenge) {
+                        pq_key,
+                        pq_sig,
+                    } => match mb.register(
+                        &cert,
+                        &sig,
+                        &pq_key,
+                        &pq_sig,
+                        passes.as_deref(),
+                        visitor,
+                        &challenge,
+                    ) {
                         Ok(r) => {
                             if let MailboxFrame::Registered { mailbox, .. } = &r {
                                 own.insert(mailbox.clone());

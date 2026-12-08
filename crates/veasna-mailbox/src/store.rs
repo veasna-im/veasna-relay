@@ -89,6 +89,8 @@ pub enum Refusal {
     Invalid,
     /// Already held.
     Duplicate,
+    /// The device's pinned ML-DSA-65 key didn't sign this registration.
+    PostQuantum,
 }
 
 impl Refusal {
@@ -100,6 +102,7 @@ impl Refusal {
             Refusal::RateLimited => "rate_limited",
             Refusal::Invalid => "invalid",
             Refusal::Duplicate => "duplicate",
+            Refusal::PostQuantum => "post_quantum",
         }
     }
 }
@@ -117,6 +120,10 @@ pub struct Mailbox {
     /// A visitor's registration (local assist): expires after `visitor_expiry_ms`.
     #[serde(default)]
     pub visitor: bool,
+    /// Devices' ML-DSA-65 keys (signing key hex -> ML-DSA key hex), pinned at their first
+    /// registration that carried one ([`crate::pq`]).
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub pq_keys: HashMap<String, String>,
 }
 
 /// One envelope held.
@@ -291,8 +298,29 @@ impl Mailboxes {
         visitor: bool,
         now: i64,
     ) -> Result<Registered, Refusal> {
+        self.register_pq(cert, None, passes, visitor, now)
+    }
+
+    /// Like [`Mailboxes::register`], with the device's ML-DSA-65 key whose signature the caller
+    /// checked (`None`: no such signature). The first key a device registers with is pinned; a
+    /// registration without it (or with another one) is refused from then on.
+    pub fn register_pq(
+        &mut self,
+        cert: &DeviceCert,
+        pq_key: Option<&str>,
+        passes: Option<&[String]>,
+        visitor: bool,
+        now: i64,
+    ) -> Result<Registered, Refusal> {
         self.prune(now);
         let tag = hex::encode(&mailbox_tag(&cert.root_pub));
+        let dev = hex::encode(&cert.device_sign_pub);
+        let pq_key = pq_key.map(|k| k.trim().to_lowercase());
+        if let Some(pinned) = self.boxes.get(&tag).and_then(|b| b.pq_keys.get(&dev))
+            && pq_key.as_deref() != Some(pinned.as_str())
+        {
+            return Err(Refusal::PostQuantum);
+        }
         if !self.boxes.contains_key(&tag) && self.boxes.len() >= self.limits.max_mailboxes {
             return Err(Refusal::Full);
         }
@@ -304,8 +332,14 @@ impl Mailboxes {
             secured: true,
             passes: HashSet::new(),
             visitor,
+            pq_keys: HashMap::new(),
         });
         b.last_seen_ms = now;
+        if let Some(k) = pq_key
+            && b.pq_keys.len() < 64
+        {
+            b.pq_keys.entry(dev).or_insert(k);
+        }
         // A member's own registration outlasts a visitor's; never the other way round.
         b.visitor &= visitor;
         if let Some(list) = passes {
@@ -631,6 +665,30 @@ mod tests {
             .unwrap();
         assert_eq!(m.mail_count(), 4);
         assert_eq!(m.stamps(&[first]).len(), 2, "held + fetched kept after delete");
+    }
+
+    /// ImCloud Issue #230: a device's ML-DSA-65 key is pinned at its first registration that
+    /// carries one; later registrations of that device need the same key. Other devices of the
+    /// account (and older clients, until they send one) aren't affected.
+    #[test]
+    fn post_quantum_keys_are_pinned_per_device() {
+        let mut m = Mailboxes::new(Limits::default());
+        let (bob, _) = person(10);
+        m.register(&bob, None, false, 0).unwrap();
+        m.register_pq(&bob, Some("AA11"), None, false, 1).unwrap();
+        assert_eq!(m.register(&bob, None, false, 2), Err(Refusal::PostQuantum));
+        assert_eq!(
+            m.register_pq(&bob, Some("bb22"), None, false, 2),
+            Err(Refusal::PostQuantum)
+        );
+        assert!(m.register_pq(&bob, Some("aa11"), None, false, 3).is_ok());
+        let snap = m.snapshot();
+        let mut back = Mailboxes::restore(&snap, Limits::default()).unwrap();
+        assert_eq!(
+            back.register(&bob, None, false, 4),
+            Err(Refusal::PostQuantum),
+            "kept in snapshots"
+        );
     }
 
     #[test]
