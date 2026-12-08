@@ -19,7 +19,7 @@ name = "veasna-relay"
 path = "src/main.rs"
 
 [dependencies]
-veasna-mailbox = { path = "crates/veasna-mailbox" }
+veasna-mailbox = { version = "0.1.0", path = "crates/veasna-mailbox" }
 # Keep the iroh-relay major/minor in step with the Veasna agents and apps that use this relay.
 iroh-relay = { version = "1.5", default-features = false, features = ["server", "metrics", "tls-ring"] }
 iroh-base = { version = "1.5", default-features = false, features = ["key"] }

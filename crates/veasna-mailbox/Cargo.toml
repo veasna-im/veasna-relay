@@ -11,7 +11,7 @@ publish = false
 # Kept small and free of networking so ImCloud's app core (also built for wasm32) can link it:
 # the relay and the Mini LAN Agent add their own transport around it.
 [dependencies]
-ed25519-dalek = { version = "2.1", default-features = false, features = ["fast", "zeroize"] }
+ed25519-dalek = { version = "3", default-features = false, features = ["fast", "zeroize"] }
 hkdf = "0.13"
 sha2 = "0.11"
 serde = { version = "1", features = ["derive"] }
