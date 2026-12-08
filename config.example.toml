@@ -36,6 +36,7 @@ http_bind = "[::]:80"
 # relays_json = "/etc/veasna-relay/relays.json"               # GET /relays.json
 # announcements_json = "/etc/veasna-relay/announcements.json" # GET /announcements.json
 # caps_json = "/etc/veasna-relay/caps.json"                   # GET /imcloud/v1/caps
+# pkarr_upstream = "172.17.0.1:8341"  # reverse-proxy /pkarr/* to an iroh-dns-server (4 KiB bodies)
 # reload_interval_secs = 10
 # max_file_bytes = 262144
 

@@ -1,7 +1,8 @@
 //! Front HTTP/HTTPS router used when `[files]` is enabled.
 //!
 //! Serves ImCloud's discovery JSON files (`/relays.json`, `/announcements.json`,
-//! `/imcloud/v1/caps`) from memory and reverse-proxies all other requests — including
+//! `/imcloud/v1/caps`) from memory, reverse-proxies `/pkarr/*` to an address server when
+//! `[files] pkarr_upstream` is set, and reverse-proxies all other requests — including
 //! `/relay` WebSocket upgrades, `/ping`, and `/generate_204` — to the inner `iroh-relay`
 //! listening on loopback.
 
@@ -37,6 +38,22 @@ use crate::{
 };
 
 type RespBody = BoxBody<Bytes, hyper::Error>;
+
+/// Largest pkarr request body passed on (a signed packet is at most 1104 bytes).
+pub const PKARR_MAX_BODY: u64 = 4096;
+
+/// What the HTTPS (or plain-mode) listener routes requests to.
+#[derive(Clone)]
+struct Routes {
+    store: Arc<FileStore>,
+    upstream: SocketAddr,
+    pkarr: Option<Arc<str>>,
+}
+
+/// `/pkarr` and everything below it.
+fn is_pkarr_path(path: &str) -> bool {
+    path == "/pkarr" || path.starts_with("/pkarr/")
+}
 
 fn full_body(resp: Response<Full<Bytes>>) -> Response<RespBody> {
     resp.map(|b| b.map_err(|never: Infallible| match never {}).boxed())
@@ -190,6 +207,11 @@ pub async fn spawn(
     tls: Option<(FrontTls, Option<JoinHandle<()>>)>,
 ) -> Result<FrontHandle> {
     let mut tasks = Vec::new();
+    let routes = Routes {
+        store,
+        upstream,
+        pkarr: cfg.files.pkarr_upstream.as_deref().map(Arc::from),
+    };
 
     match (&cfg.tls, tls) {
         (Some(tls_cfg), Some((front_tls, acme_task))) => {
@@ -208,12 +230,7 @@ pub async fn spawn(
             let http_addr = http_listener.local_addr()?;
 
             // HTTPS listener: serves discovery files + proxies everything else to inner relay.
-            tasks.push(tokio::spawn(run_tls_loop(
-                https_listener,
-                front_tls,
-                store,
-                upstream,
-            )));
+            tasks.push(tokio::spawn(run_tls_loop(https_listener, front_tls, routes)));
 
             // Plain HTTP listener: captive-portal probe (/generate_204) only, matching iroh-relay.
             tasks.push(tokio::spawn(run_captive_portal_loop(http_listener, upstream)));
@@ -230,7 +247,7 @@ pub async fn spawn(
                 .await
                 .with_context(|| format!("cannot bind front HTTP listener on {}", cfg.relay.http_bind))?;
             let http_addr = listener.local_addr()?;
-            tasks.push(tokio::spawn(run_plain_loop(listener, store, upstream)));
+            tasks.push(tokio::spawn(run_plain_loop(listener, routes)));
             Ok(FrontHandle {
                 http_addr: Some(http_addr),
                 https_addr: None,
@@ -240,9 +257,9 @@ pub async fn spawn(
     }
 }
 
-async fn run_plain_loop(listener: TcpListener, store: Arc<FileStore>, upstream: SocketAddr) {
+async fn run_plain_loop(listener: TcpListener, routes: Routes) {
     loop {
-        let (stream, _) = match listener.accept().await {
+        let (stream, peer) = match listener.accept().await {
             Ok(s) => s,
             Err(e) => {
                 tracing::warn!("front HTTP accept: {e}");
@@ -250,9 +267,9 @@ async fn run_plain_loop(listener: TcpListener, store: Arc<FileStore>, upstream: 
                 continue;
             }
         };
-        let store = store.clone();
+        let routes = routes.clone();
         tokio::spawn(async move {
-            serve_io(stream, store, upstream).await;
+            serve_io(stream, routes, peer).await;
         });
     }
 }
@@ -286,9 +303,9 @@ async fn run_captive_portal_loop(listener: TcpListener, upstream: SocketAddr) {
     }
 }
 
-async fn run_tls_loop(listener: TcpListener, tls: FrontTls, store: Arc<FileStore>, upstream: SocketAddr) {
+async fn run_tls_loop(listener: TcpListener, tls: FrontTls, routes: Routes) {
     loop {
-        let (stream, _) = match listener.accept().await {
+        let (stream, peer) = match listener.accept().await {
             Ok(s) => s,
             Err(e) => {
                 tracing::warn!("front HTTPS accept: {e}");
@@ -297,7 +314,7 @@ async fn run_tls_loop(listener: TcpListener, tls: FrontTls, store: Arc<FileStore
             }
         };
         let tls = tls.clone();
-        let store = store.clone();
+        let routes = routes.clone();
         tokio::spawn(async move {
             let tls_stream = match &tls.acceptor {
                 FrontTlsAcceptor::Manual(a) => match a.accept(stream).await {
@@ -325,22 +342,25 @@ async fn run_tls_loop(listener: TcpListener, tls: FrontTls, store: Arc<FileStore
                     }
                 },
             };
-            serve_io(tls_stream, store, upstream).await;
+            serve_io(tls_stream, routes, peer).await;
         });
     }
 }
 
-async fn serve_io<I>(io: I, store: Arc<FileStore>, upstream: SocketAddr)
+async fn serve_io<I>(io: I, routes: Routes, peer: SocketAddr)
 where
     I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let svc = service_fn(move |req: Request<Incoming>| {
-        let store = store.clone();
+        let routes = routes.clone();
         async move {
-            if files::is_discovery_path(req.uri().path()) {
-                Ok::<_, Infallible>(full_body(files::respond(&store, &req)))
+            let path = req.uri().path();
+            if files::is_discovery_path(path) {
+                Ok::<_, Infallible>(full_body(files::respond(&routes.store, &req)))
+            } else if let (Some(pkarr), true) = (&routes.pkarr, is_pkarr_path(path)) {
+                Ok::<_, Infallible>(proxy_pkarr(pkarr, peer, req).await)
             } else {
-                Ok::<_, Infallible>(proxy_request(upstream, req).await)
+                Ok::<_, Infallible>(proxy_request(routes.upstream, req).await)
             }
         }
     });
@@ -354,6 +374,52 @@ where
     if let Err(e) = conn.await {
         tracing::debug!("front connection: {e}");
     }
+}
+
+/// Passes a `/pkarr` request to the address server: bodies over [`PKARR_MAX_BODY`] are refused,
+/// `X-Forwarded-For` / `X-Real-IP` are replaced (not appended) with the client's address so the
+/// server's per-client rate limit can't be dodged, and responses allow any origin (web apps).
+async fn proxy_pkarr(upstream: &str, peer: SocketAddr, mut req: Request<Incoming>) -> Response<RespBody> {
+    let declared = req
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok());
+    let too_big = match declared {
+        Some(n) => n > PKARR_MAX_BODY,
+        // No length: only bodiless methods are passed on.
+        None => !matches!(
+            *req.method(),
+            hyper::Method::GET | hyper::Method::HEAD | hyper::Method::OPTIONS
+        ),
+    };
+    if too_big {
+        return with_cors(plain_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "payload too large\n",
+        ));
+    }
+    let ip = header::HeaderValue::from_str(&peer.ip().to_canonical().to_string())
+        .unwrap_or_else(|_| header::HeaderValue::from_static("unknown"));
+    let headers = req.headers_mut();
+    headers.remove(header::UPGRADE);
+    headers.insert("x-forwarded-for", ip.clone());
+    headers.insert("x-real-ip", ip);
+    let addr = match tokio::net::lookup_host(upstream).await.map(|mut a| a.next()) {
+        Ok(Some(a)) => a,
+        Ok(None) | Err(_) => {
+            tracing::warn!("front pkarr upstream {upstream}: cannot resolve");
+            return with_cors(plain_response(StatusCode::BAD_GATEWAY, "bad gateway\n"));
+        }
+    };
+    with_cors(proxy_request(addr, req).await)
+}
+
+fn with_cors(mut resp: Response<RespBody>) -> Response<RespBody> {
+    resp.headers_mut()
+        .entry(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+        .or_insert(header::HeaderValue::from_static("*"));
+    resp
 }
 
 async fn proxy_request(upstream: SocketAddr, mut req: Request<Incoming>) -> Response<RespBody> {

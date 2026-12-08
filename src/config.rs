@@ -195,6 +195,9 @@ pub struct FilesSection {
     pub announcements_json: Option<PathBuf>,
     /// Served at `GET /imcloud/v1/caps` if the file exists and is valid JSON.
     pub caps_json: Option<PathBuf>,
+    /// `host:port` of an address server's HTTP listener (iroh-dns-server); when set,
+    /// `/pkarr/*` is reverse-proxied to it (4 KiB body cap, client IP in `X-Forwarded-For`).
+    pub pkarr_upstream: Option<String>,
     /// How often to check files for changes, in seconds (0 = only on SIGHUP).
     #[serde(default = "default_reload_secs")]
     pub reload_interval_secs: u64,
@@ -210,6 +213,7 @@ impl Default for FilesSection {
             relays_json: None,
             announcements_json: None,
             caps_json: None,
+            pkarr_upstream: None,
             reload_interval_secs: default_reload_secs(),
             max_file_bytes: default_max_file_bytes(),
         }
