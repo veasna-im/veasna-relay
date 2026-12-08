@@ -6,6 +6,16 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- Optional `[endpoint]` section: the relay runs an iroh endpoint of its own speaking the open
+  ImCloud relay protocol `imcloud/relay/1` (documented in `PROTOCOL.md`). Version 1 carries
+  keep-alive sessions (`hello` / `welcome`, `ping` / `pong` every 25 s, idle sessions closed
+  after 90 s), so clients that rely on this relay alone stay reachable. The endpoint key is
+  created on first start (`secret_key_file`); the endpoint admits exactly the clients the
+  relay admits and is always admitted to its own relay. With `[files]` and no `caps_json`, the
+  relay serves a generated `/imcloud/v1/caps` naming the endpoint.
+- README section on the secured mailbox that comes next.
+
 ## [0.2.0] - 2026-12-07
 
 ### Added

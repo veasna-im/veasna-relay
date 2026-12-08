@@ -24,6 +24,11 @@ their IP addresses and how much traffic they send. `veasna-relay` wraps the upst
 - **Optional discovery files (`[files]`).** Serve ImCloud's pre-signed `relays.json`,
   `announcements.json`, and `caps.json` (`/imcloud/v1/caps`) as opaque JSON bytes with CORS,
   `ETag`/`If-None-Match` (304) and hot-reload. The relay never signs or verifies them.
+- **ImCloud relay protocol (`[endpoint]`, optional).** The relay runs an iroh endpoint of its
+  own that speaks the open [ImCloud relay protocol](PROTOCOL.md) (`imcloud/relay/1`). Version 1
+  carries keep-alive sessions, so a client that relies on this relay alone stays reachable (iroh
+  drops an idle relay connection after 60 s). The endpoint is announced in the generated
+  `/imcloud/v1/caps`, and it admits exactly the clients the relay admits.
 - **`/healthz`.** Reports counters only (including `tls`, `quic`, and per-source list counts),
   never endpoint IDs, and binds to localhost by default. Optional Prometheus metrics come from
   iroh-relay.
@@ -31,6 +36,16 @@ their IP addresses and how much traffic they send. `veasna-relay` wraps the upst
 
 It speaks the standard iroh 1.5 relay protocol: clients add its URL to their relay map like
 any other iroh relay.
+
+## Coming next: the secured mailbox
+
+veasna-relay will also hold offline mail, and **only your contacts can leave you mail**. Each
+contact holds an anonymous pass derived from your identity and theirs. Your mailbox lists only
+the passes' public halves, which are random-looking keys, so **the relay can't tell who your
+contacts are**. Mail signed with a listed pass gets in; strangers can only send a contact
+request through a small, rate-limited request inbox. Removing a contact cuts them off. It is
+**on by default**. ImCloud's mailbox helpers already work this way; it moves into veasna-relay
+next, on the same `imcloud/relay/1` connection as the keep-alive. See [PROTOCOL.md](PROTOCOL.md).
 
 ## Quick start
 
