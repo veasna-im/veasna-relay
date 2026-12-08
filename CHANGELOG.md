@@ -7,6 +7,11 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- **Post-quantum mailbox registration** (ImCloud Issue #230): `register` may carry the device's
+  ML-DSA-65 key and signature (`pq_key`, `pq_sig`, documented in `PROTOCOL.md`); the relay pins
+  the key per device on first use and then refuses that device's registrations without it.
+  Optional, so older clients keep working; `veasna_mailbox::pq` signs and checks it the way
+  ImCloud's apps do. iroh relay behaviour is unchanged.
 - **The secured mailbox** (`[endpoint.mailbox]`, protocol version 2, documented in
   `PROTOCOL.md`): offline mail that only the owner's contacts can leave, proven by anonymous
   contact passes, plus a small request inbox for strangers. `register` (device certificate and a

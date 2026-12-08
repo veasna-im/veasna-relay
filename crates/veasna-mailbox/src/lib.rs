@@ -16,6 +16,7 @@
 pub mod cert;
 pub mod hex;
 pub mod pass;
+pub mod pq;
 pub mod proto;
 pub mod stamp;
 pub mod store;

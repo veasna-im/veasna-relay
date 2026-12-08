@@ -62,7 +62,7 @@ pub enum MailboxFrame {
     /// Register the caller's own mailbox. `cert`: its 200-byte device certificate (hex); `sig`:
     /// that device's signature over [`register_msg`]. `passes`: the public halves of the contact
     /// passes it accepts (`None` keeps the earlier list). `visitor`: a visitor's registration on a
-    /// local assist relay (expires after an hour).
+    /// local assist relay (expires after an hour). `pq_key` / `pq_sig`: see below.
     Register {
         cert: String,
         sig: String,
@@ -70,6 +70,12 @@ pub enum MailboxFrame {
         passes: Option<Vec<String>>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         visitor: bool,
+        /// The device's ML-DSA-65 key (hex) and its signature (hex) over [`register_msg`]
+        /// ([`crate::pq`]). Pinned per device on first use; then required. Older clients send none.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        pq_key: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        pq_sig: String,
     },
     Registered {
         mailbox: String,

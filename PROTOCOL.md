@@ -92,6 +92,13 @@ Formats are those of ImCloud (its SPEC §6.23.2, §6.23.8.5, §6.23.17). Hex is 
   `Ed25519(seed, "imcloud-mailbox-pass-v1\0" ‖ envelope id (32))`.
 - **Registration signature:** `Ed25519(device signing key, "imcloud-relay-register-v1\0" ‖
   relay endpoint id (32) ‖ challenge (32))`, so it is good for one relay and one session only.
+- **Post-quantum registration signature (optional):** `pq_key` is the device's ML-DSA-65 key
+  (FIPS 204; `ξ = HKDF-SHA256(salt = "imcloud-mldsa-device-v1", ikm = device signing seed,
+  info = device signing public key)`, `KeyGen_internal(ξ)`) and `pq_sig` its signature over the
+  same bytes with `ctx = "imcloud-relay-register-pq-v1"`, both hex. The relay pins a device's key at
+  its first registration that carries one and refuses that device's registrations without it (or
+  with another key) from then on, so a forger who broke only Ed25519 can't take over the mailbox.
+  Clients that send no `pq_key` keep working until they do.
 - **Transit stamp:** `{holder, env, ev, at_ms, sig}` with `ev` one of `held`, `fetched`,
   `forwarded` and `sig = Ed25519(holder key, "imcloud-transit-stamp-v1\0" ‖ holder (32) ‖
   env id (32) ‖ ev byte (held 1, fetched 2, forwarded 3) ‖ at_ms (8 BE))`. The relay's holder key
@@ -99,7 +106,7 @@ Formats are those of ImCloud (its SPEC §6.23.2, §6.23.8.5, §6.23.17). Hex is 
 
 | Direction | Frame | Meaning |
 |---|---|---|
-| client → relay | `{"t":"register","cert":"…","sig":"…","passes":["…"],"visitor":false}` | Register the caller's own mailbox. `passes` (optional): the public halves of the passes it accepts; absent keeps the earlier list. A new mailbox is secured from the start. `visitor`: a visitor on a local assist relay |
+| client → relay | `{"t":"register","cert":"…","sig":"…","passes":["…"],"visitor":false,"pq_key":"…","pq_sig":"…"}` | Register the caller's own mailbox. `pq_key`, `pq_sig` (optional): see above. `passes` (optional): the public halves of the passes it accepts; absent keeps the earlier list. A new mailbox is secured from the start. `visitor`: a visitor on a local assist relay |
 | relay → client | `{"t":"registered","mailbox":"…","root":"…","expires_after_ms":…,"secured":true,"passes":12}` | The tag, and how long the registration lasts without use (30 days; 1 hour for visitors) |
 | client → relay | `{"t":"put","envelopes":[{…}],"passes":[{"id":"…","pass_pub_hex":"…","sig_hex":"…"}]}` | Leave mail (at most 64 envelopes). Each envelope is a JSON object with at least `id` and `mailbox_tag` (64 hex each); `expires_at_ms`, when set, shortens how long it is kept. Anything else is opaque to the relay |
 | relay → client | `{"t":"put_result","items":[{"id":"…","ok":true,"stamp":{…}}]}` | Per envelope: taken (with the `held` stamp) or refused with a `reason`: `full`, `not_registered`, `no_pass`, `rate_limited`, `invalid`, `duplicate` |

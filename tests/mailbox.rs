@@ -123,6 +123,8 @@ async fn secured_mailbox_round_trip() {
             sig: wrong,
             passes: None,
             visitor: false,
+            pq_key: String::new(),
+            pq_sig: String::new(),
         })
         .await;
     assert!(refused.is_err());
@@ -132,6 +134,8 @@ async fn secured_mailbox_round_trip() {
             sig: sign_register(&[11; 32], &relay_id, &challenge),
             passes: Some(vec![hex::encode(&pass_public(&pass_seed))]),
             visitor: false,
+            pq_key: String::new(),
+            pq_sig: String::new(),
         })
         .await
         .unwrap();
@@ -147,6 +151,26 @@ async fn secured_mailbox_round_trip() {
     assert_eq!(mailbox, tag);
     assert!(secured);
     assert_eq!(passes, 1);
+
+    // ImCloud Issue #230: a registration with the device's ML-DSA-65 signature pins its key; one
+    // with Ed25519 alone is refused from then on (and a bad ML-DSA signature always).
+    let (pq_key, pq_sig) = veasna_mailbox::pq::sign_register(&[11; 32], &relay_id, &challenge);
+    let (_, other_sig) = veasna_mailbox::pq::sign_register(&[11; 32], &relay_id, &[0; 32]);
+    let reg_pq = |pq_key: &str, pq_sig: &str| MailboxFrame::Register {
+        cert: hex::encode(&cert),
+        sig: sign_register(&[11; 32], &relay_id, &challenge),
+        passes: None,
+        visitor: false,
+        pq_key: pq_key.to_string(),
+        pq_sig: pq_sig.to_string(),
+    };
+    assert!(bob.mailbox(&reg_pq(&pq_key, &other_sig)).await.is_err());
+    assert!(bob.mailbox(&reg_pq(&pq_key, &pq_sig)).await.is_ok());
+    assert!(
+        bob.mailbox(&reg_pq("", "")).await.is_err(),
+        "Ed25519 alone after the pin"
+    );
+    assert!(bob.mailbox(&reg_pq(&pq_key, &pq_sig)).await.is_ok());
 
     // Bob waits; Alice leaves mail under her pass and Bob gets it at once.
     let waiter = tokio::spawn(async move {
