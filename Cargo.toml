@@ -19,6 +19,8 @@ path = "src/main.rs"
 # Keep the iroh-relay major/minor in step with the Veasna agents and apps that use this relay.
 iroh-relay = { version = "1.5", default-features = false, features = ["server", "metrics", "tls-ring"] }
 iroh-base = { version = "1.5", default-features = false, features = ["key"] }
+# The relay's own endpoint (`[endpoint]`, ImCloud relay protocol).
+iroh = { version = "1.5", default-features = false, features = ["tls-ring"] }
 anyhow = "1"
 clap = { version = "4", features = ["derive", "env"] }
 ed25519-dalek = { version = "3", default-features = false }
@@ -41,8 +43,6 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"]
 x509-parser = "0.18"
 
 [dev-dependencies]
-# Same iroh line as the Veasna agents and apps: proves they can use this relay.
-iroh = { version = "1.5", default-features = false, features = ["tls-ring"] }
 iroh-dns = "1.5"
 rcgen = "0.14"
 tempfile = "3"

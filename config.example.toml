@@ -39,6 +39,16 @@ http_bind = "[::]:80"
 # reload_interval_secs = 10
 # max_file_bytes = 262144
 
+# The relay's own iroh endpoint speaking the open ImCloud relay protocol (imcloud/relay/1,
+# keep-alive sessions; see PROTOCOL.md). With [tls] it needs [files] enabled. The generated
+# /imcloud/v1/caps (when no caps_json is set) announces it.
+# [endpoint]
+# enabled = false
+# secret_key_file = "/var/lib/veasna-relay/endpoint.key"   # created on first start
+# public_url = "https://relay.example.com/relay"           # the URL clients use
+# max_sessions = 20000
+# idle_timeout_secs = 90
+
 [access]
 # "allowlist": only listed endpoint IDs may use the relay (default).
 # "denylist":  everyone except listed endpoint IDs.

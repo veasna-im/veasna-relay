@@ -6,6 +6,7 @@
 pub mod access;
 pub mod cert;
 pub mod config;
+pub mod endpoint;
 pub mod files;
 pub mod front;
 pub mod health;

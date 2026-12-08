@@ -126,6 +126,8 @@ pub struct AccessStats {
 pub struct RelayAccess {
     mode: AccessMode,
     list: Arc<EndpointList>,
+    /// The relay's own endpoints (`[endpoint]`), always admitted.
+    own: Mutex<HashSet<EndpointId>>,
     caps: ConnectionCaps,
     live: Mutex<Live>,
     allowed: AtomicU64,
@@ -138,6 +140,7 @@ impl RelayAccess {
         Self {
             mode,
             list,
+            own: Mutex::new(HashSet::new()),
             caps,
             live: Mutex::new(Live::default()),
             allowed: AtomicU64::new(0),
@@ -150,8 +153,16 @@ impl RelayAccess {
         &self.list
     }
 
+    /// Always admits `id` (the relay's own endpoint).
+    pub fn allow_own(&self, id: EndpointId) {
+        self.own.lock().unwrap_or_else(|p| p.into_inner()).insert(id);
+    }
+
     /// Whether the endpoint passes the list check (ignores connection caps).
     pub fn is_listed_ok(&self, id: &EndpointId) -> bool {
+        if self.own.lock().unwrap_or_else(|p| p.into_inner()).contains(id) {
+            return true;
+        }
         match self.mode {
             AccessMode::Open => true,
             AccessMode::Allowlist => self.list.contains(id),

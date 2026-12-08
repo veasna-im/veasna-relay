@@ -42,6 +42,8 @@ pub struct Config {
     #[serde(default)]
     pub files: FilesSection,
     #[serde(default)]
+    pub endpoint: EndpointSection,
+    #[serde(default)]
     pub access: AccessSection,
     #[serde(default)]
     pub limits: LimitsSection,
@@ -216,6 +218,52 @@ impl Default for FilesSection {
 
 fn default_max_file_bytes() -> usize {
     DEFAULT_MAX_FILE_BYTES
+}
+
+/// `[endpoint]` — the relay's own iroh endpoint speaking the open ImCloud relay protocol
+/// (`imcloud/relay/1`: keep-alive sessions; see `PROTOCOL.md`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EndpointSection {
+    /// Run the endpoint (default `false`).
+    #[serde(default)]
+    pub enabled: bool,
+    /// The endpoint's secret key (64 hex characters), created on first start when missing.
+    #[serde(default = "default_endpoint_key")]
+    pub secret_key_file: PathBuf,
+    /// The relay URL clients use to reach this relay (`https://relay.example.com/relay`), announced
+    /// in the generated `/imcloud/v1/caps`.
+    pub public_url: Option<String>,
+    /// Most sessions at once.
+    #[serde(default = "default_max_sessions")]
+    pub max_sessions: usize,
+    /// A session without a frame for this long is closed (seconds, at least 30).
+    #[serde(default = "default_idle_secs")]
+    pub idle_timeout_secs: u64,
+}
+
+impl Default for EndpointSection {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            secret_key_file: default_endpoint_key(),
+            public_url: None,
+            max_sessions: default_max_sessions(),
+            idle_timeout_secs: default_idle_secs(),
+        }
+    }
+}
+
+fn default_endpoint_key() -> PathBuf {
+    PathBuf::from("/var/lib/veasna-relay/endpoint.key")
+}
+
+fn default_max_sessions() -> usize {
+    20_000
+}
+
+fn default_idle_secs() -> u64 {
+    90
 }
 
 /// `[access]`
@@ -414,6 +462,20 @@ impl Config {
         }
         if let Some(pk) = &self.access.list_url_pubkey {
             crate::reload::parse_verifying_key(pk).context("invalid access.list_url_pubkey")?;
+        }
+        if self.endpoint.enabled {
+            if self.tls.is_some() && !self.files.enabled {
+                bail!(
+                    "[endpoint] with [tls] needs [files] enabled (the endpoint reaches the relay over its loopback listener)"
+                );
+            }
+            if let Some(u) = &self.endpoint.public_url {
+                let parsed =
+                    reqwest::Url::parse(u).with_context(|| format!("invalid endpoint.public_url {u:?}"))?;
+                if !matches!(parsed.scheme(), "https" | "http") {
+                    bail!("endpoint.public_url must be http(s)");
+                }
+            }
         }
         if self.limits.client_rx_bytes_per_second == 0 && self.limits.client_rx_max_burst_bytes != 0 {
             bail!("limits.client_rx_max_burst_bytes needs limits.client_rx_bytes_per_second");

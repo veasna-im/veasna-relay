@@ -51,6 +51,21 @@ impl FileStore {
             .cloned()
     }
 
+    /// Serves `body` (JSON) at `route` unless a configured file already provides it.
+    pub fn set_generated(&self, route: &'static str, body: Vec<u8>) {
+        if self.get(route).is_some() {
+            return;
+        }
+        let etag = sha256_etag(&body);
+        self.set(
+            route,
+            Some(FileEntry {
+                body: Bytes::from(body),
+                etag,
+            }),
+        );
+    }
+
     fn set(&self, route: &'static str, entry: Option<FileEntry>) {
         let mut guard = self.entries.write().unwrap_or_else(|p| p.into_inner());
         match entry {

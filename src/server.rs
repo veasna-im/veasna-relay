@@ -30,6 +30,7 @@ pub struct RunningRelay {
     pub reload_stats: Arc<ReloadStats>,
     reloader: Option<JoinHandle<()>>,
     health: Option<(SocketAddr, JoinHandle<()>)>,
+    endpoint: Option<crate::endpoint::EndpointHandle>,
 }
 
 impl RunningRelay {
@@ -52,6 +53,11 @@ impl RunningRelay {
     /// QUIC address-discovery address, when on.
     pub fn quic_addr(&self) -> Option<SocketAddr> {
         self.server.quic_addr()
+    }
+
+    /// The relay's own endpoint (`[endpoint]`), when on.
+    pub fn endpoint(&self) -> Option<&crate::endpoint::EndpointHandle> {
+        self.endpoint.as_ref()
     }
 
     /// `/healthz` address, when on.
@@ -95,6 +101,9 @@ impl RunningRelay {
         }
         if let Some((_, h)) = self.health.take() {
             h.abort();
+        }
+        if let Some(e) = self.endpoint.take() {
+            e.shutdown().await;
         }
         if let Err(e) = self.server.shutdown().await {
             tracing::warn!("relay shutdown: {e}");
@@ -149,8 +158,10 @@ pub async fn start(cfg: &Config) -> Result<RunningRelay> {
         },
     ));
 
+    let mut file_store = None;
     let (server, front, file_reloader) = if cfg.files.enabled {
         let (store, file_reloader) = files::init_and_spawn(&cfg.files);
+        file_store = Some(store.clone());
         let front_tls = match &cfg.tls {
             Some(t) => Some(front::build_front_tls(t).await?),
             None => None,
@@ -190,6 +201,27 @@ pub async fn start(cfg: &Config) -> Result<RunningRelay> {
         tracing::info!("QUIC address discovery on {a}");
     }
 
+    // The relay's own endpoint reaches the relay over the plain loopback listener.
+    let endpoint = if cfg.endpoint.enabled {
+        let port = server
+            .http_addr()
+            .ok_or_else(|| anyhow!("[endpoint] needs the relay's plain HTTP listener"))?
+            .port();
+        let local: iroh::RelayUrl = format!("http://127.0.0.1:{port}")
+            .parse()
+            .map_err(|e| anyhow!("loopback relay URL: {e}"))?;
+        let handle = crate::endpoint::spawn(&cfg.endpoint, local, access.clone()).await?;
+        if let (Some(store), Some(url)) = (&file_store, &cfg.endpoint.public_url) {
+            store.set_generated(
+                files::CAPS_PATH,
+                crate::endpoint::caps_json(&handle.id_hex(), url),
+            );
+        }
+        Some(handle)
+    } else {
+        None
+    };
+
     let reloader = spawn_reloader(
         source,
         list_cache,
@@ -222,6 +254,7 @@ pub async fn start(cfg: &Config) -> Result<RunningRelay> {
         reload_stats,
         reloader,
         health,
+        endpoint,
     })
 }
 
