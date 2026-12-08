@@ -199,6 +199,20 @@ server {
 ImCloud runs an external [`iroh-dns-server`](https://github.com/n0-computer/iroh-dns-server)
 (1.6.0) next to the relay at `https://HOST/pkarr`. It is **not** embedded in `veasna-relay`.
 
+When `veasna-relay` terminates TLS itself (`[tls]` with `[files] enabled`), it can serve
+`/pkarr` on its own: set `pkarr_upstream` to the address server's HTTP listener and no reverse
+proxy is needed. It refuses bodies over 4 KiB, puts the client's address in `X-Forwarded-For`
+(replacing whatever the client sent, so `smart` rate limiting sees real clients) and adds
+`Access-Control-Allow-Origin: *`:
+
+```toml
+[files]
+enabled = true
+pkarr_upstream = "172.17.0.1:8341"   # iroh-dns-server on the Docker host's bridge address
+```
+
+Otherwise, put it behind nginx or Caddy as below.
+
 `docker-compose.example.yml` includes an optional `iroh-dns-server` service behind the `dns`
 profile (`docker compose -f docker-compose.example.yml --profile dns up -d`). Configure it to
 bind pkarr HTTP on loopback only, cap request bodies at 4 KiB, and enable `smart` rate limiting:

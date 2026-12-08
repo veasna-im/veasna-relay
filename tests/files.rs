@@ -50,6 +50,7 @@ async fn discovery_files_headers_etag_reload_and_missing() {
         relays_json: Some(relays_path.clone()),
         announcements_json: Some(announcements_path.clone()),
         caps_json: Some(caps_path),
+        pkarr_upstream: None,
         reload_interval_secs: 1,
         max_file_bytes: 262_144,
     };
@@ -181,6 +182,7 @@ async fn iroh_endpoints_connect_through_https_front_router() {
         relays_json: Some(relays_path),
         announcements_json: None,
         caps_json: None,
+        pkarr_upstream: None,
         reload_interval_secs: 0,
         max_file_bytes: 262_144,
     };
@@ -269,5 +271,109 @@ async fn iroh_endpoints_connect_through_https_front_router() {
 
     client.close().await;
     server.close().await;
+    relay.shutdown().await;
+}
+
+/// A one-request-per-connection HTTP stand-in for iroh-dns-server: records each request's head and
+/// body and answers 200 with `ok`.
+async fn fake_pkarr_server() -> (std::net::SocketAddr, tokio::sync::mpsc::UnboundedReceiver<String>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        loop {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    let n = s.read(&mut chunk).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    let text = String::from_utf8_lossy(&buf).to_string();
+                    if let Some(end) = text.find("\r\n\r\n") {
+                        let len = text[..end]
+                            .lines()
+                            .find_map(|l| {
+                                l.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .map(|v| v.trim().parse::<usize>().unwrap())
+                            })
+                            .unwrap_or(0);
+                        if buf.len() >= end + 4 + len {
+                            break;
+                        }
+                    }
+                }
+                tx.send(String::from_utf8_lossy(&buf).to_string()).ok();
+                s.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok")
+                    .await
+                    .ok();
+            });
+        }
+    });
+    (addr, rx)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pkarr_is_proxied_with_client_ip_cors_and_a_body_cap() {
+    let (upstream, mut seen) = fake_pkarr_server().await;
+
+    let mut cfg = Config::default();
+    cfg.relay.http_bind = ([127, 0, 0, 1], 0).into();
+    cfg.status.enabled = false;
+    cfg.access.mode = AccessMode::Open;
+    cfg.files = FilesSection {
+        enabled: true,
+        pkarr_upstream: Some(upstream.to_string()),
+        ..FilesSection::default()
+    };
+    let relay = veasna_relay::start(&cfg).await.unwrap();
+    let base = format!("http://{}", relay.http_addr().unwrap());
+    let client = reqwest::Client::new();
+
+    // A PUT reaches the address server with its body; a spoofed X-Forwarded-For is replaced.
+    let put = client
+        .put(format!("{base}/pkarr/abc"))
+        .header("x-forwarded-for", "6.6.6.6")
+        .body(vec![7u8; 200])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put.status(), 200);
+    assert_eq!(put.headers()["access-control-allow-origin"], "*");
+    assert_eq!(put.text().await.unwrap(), "ok");
+    let req = seen.recv().await.unwrap().to_ascii_lowercase();
+    assert!(req.starts_with("put /pkarr/abc http/1.1"), "{req}");
+    assert!(req.contains("x-forwarded-for: 127.0.0.1"), "{req}");
+    assert!(req.contains("x-real-ip: 127.0.0.1"), "{req}");
+    assert!(!req.contains("6.6.6.6"), "{req}");
+
+    // GET passes through too.
+    let get = client.get(format!("{base}/pkarr/abc")).send().await.unwrap();
+    assert_eq!(get.status(), 200);
+    assert!(seen.recv().await.unwrap().starts_with("GET /pkarr/abc"));
+
+    // Bodies over 4 KiB never reach it.
+    let big = client
+        .put(format!("{base}/pkarr/abc"))
+        .body(vec![0u8; 5000])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(big.status(), 413);
+    assert_eq!(big.headers()["access-control-allow-origin"], "*");
+
+    // Other paths still go to the relay, not the address server.
+    let ping = client.get(format!("{base}/ping")).send().await.unwrap();
+    assert_eq!(ping.status(), 200);
+    let _ = tokio::time::timeout(Duration::from_millis(200), seen.recv())
+        .await
+        .expect_err("only /pkarr goes to the address server");
+
     relay.shutdown().await;
 }

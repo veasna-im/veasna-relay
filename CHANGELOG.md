@@ -14,6 +14,11 @@ All notable changes to this project are documented here. The format follows
   created on first start (`secret_key_file`); the endpoint admits exactly the clients the
   relay admits and is always admitted to its own relay. With `[files]` and no `caps_json`, the
   relay serves a generated `/imcloud/v1/caps` naming the endpoint.
+- `[files] pkarr_upstream`: the relay reverse-proxies `/pkarr/*` to an address server
+  (iroh-dns-server) itself, so a relay that terminates its own TLS needs no nginx or Caddy in
+  front for `https://HOST/pkarr`. Request bodies over 4 KiB are refused, `X-Forwarded-For` /
+  `X-Real-IP` are set to the client's address (replacing anything the client sent) and
+  responses allow any origin.
 - README section on the secured mailbox that comes next.
 
 ## [0.2.0] - 2026-12-07
