@@ -103,7 +103,9 @@ async fn keepalive_session_through_the_relay() {
             features,
             ping_secs,
             idle_secs,
+            challenge,
         } => {
+            assert!(challenge.is_none(), "version 1 gets no challenge");
             assert_eq!(*v, 1);
             assert_eq!(features, &vec!["keepalive".to_string()]);
             assert_eq!(*ping_secs, PING_SECS);

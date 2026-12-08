@@ -244,6 +244,76 @@ pub struct EndpointSection {
     /// A session without a frame for this long is closed (seconds, at least 30).
     #[serde(default = "default_idle_secs")]
     pub idle_timeout_secs: u64,
+    /// `[endpoint.mailbox]`: the secured mailbox (protocol version 2, see `PROTOCOL.md`).
+    #[serde(default)]
+    pub mailbox: MailboxSection,
+}
+
+/// `[endpoint.mailbox]` — offline mail for people whose devices are away. Secured: only their
+/// contacts (holding a contact pass) can leave mail, plus a small request inbox.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MailboxSection {
+    /// Offer the mailbox (default `false`).
+    #[serde(default)]
+    pub enabled: bool,
+    /// Where mail and registrations are kept between restarts (a JSON snapshot).
+    #[serde(default = "default_mailbox_state")]
+    pub state_file: PathBuf,
+    /// Local assist (a relay on a shop's or office's LAN): every registration is a visitor's and
+    /// expires an hour after its last use.
+    #[serde(default)]
+    pub assist: bool,
+    /// Most registered mailboxes.
+    #[serde(default = "default_max_mailboxes")]
+    pub max_mailboxes: usize,
+    /// All mail held, in MiB.
+    #[serde(default = "default_mailbox_total_mib")]
+    pub max_total_mib: usize,
+    /// Longest time mail is kept, in days.
+    #[serde(default = "default_mail_days")]
+    pub mail_ttl_days: u32,
+}
+
+impl Default for MailboxSection {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            state_file: default_mailbox_state(),
+            assist: false,
+            max_mailboxes: default_max_mailboxes(),
+            max_total_mib: default_mailbox_total_mib(),
+            mail_ttl_days: default_mail_days(),
+        }
+    }
+}
+
+impl MailboxSection {
+    /// The store limits this section asks for.
+    pub fn limits(&self) -> veasna_mailbox::Limits {
+        veasna_mailbox::Limits {
+            max_mailboxes: self.max_mailboxes.max(1),
+            max_total_bytes: self.max_total_mib.max(1).saturating_mul(1024 * 1024),
+            mail_ttl_ms: i64::from(self.mail_ttl_days.clamp(1, 30)) * 86_400_000,
+            ..Default::default()
+        }
+    }
+}
+
+fn default_mailbox_state() -> PathBuf {
+    PathBuf::from("/var/lib/veasna-relay/mailbox.json")
+}
+
+fn default_max_mailboxes() -> usize {
+    20_000
+}
+
+fn default_mailbox_total_mib() -> usize {
+    512
+}
+
+fn default_mail_days() -> u32 {
+    7
 }
 
 impl Default for EndpointSection {
@@ -254,6 +324,7 @@ impl Default for EndpointSection {
             public_url: None,
             max_sessions: default_max_sessions(),
             idle_timeout_secs: default_idle_secs(),
+            mailbox: MailboxSection::default(),
         }
     }
 }

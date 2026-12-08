@@ -214,7 +214,7 @@ pub async fn start(cfg: &Config) -> Result<RunningRelay> {
         if let (Some(store), Some(url)) = (&file_store, &cfg.endpoint.public_url) {
             store.set_generated(
                 files::CAPS_PATH,
-                crate::endpoint::caps_json(&handle.id_hex(), url),
+                crate::endpoint::caps_json(&handle.id_hex(), url, &handle.features()),
             );
         }
         Some(handle)

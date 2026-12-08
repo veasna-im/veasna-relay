@@ -49,7 +49,7 @@ endpoint is always admitted to its relay. The relay closes:
 ## Framing
 
 The client opens **one bidirectional stream** per session. Each frame is a 4-byte big-endian
-length followed by a JSON object of at most 16 KiB with a string field `t`. Unknown fields are
+length followed by a JSON object of at most 16 KiB (1 MiB once version 2 is agreed) with a string field `t`. Unknown fields are
 ignored. A frame whose `t` the relay doesn't know is answered with
 `{"t":"error","code":"unknown","message":"…"}` and the session goes on, so a newer client can
 probe a relay for features.
@@ -72,20 +72,60 @@ keeps the relay connection alive by keeping a session open and pinging it.
 A phone in the background still depends on its operating system: when the OS suspends the app,
 the session ends and the relay closes it after `idle_secs`.
 
+## Version 2: the secured mailbox (`mailbox`)
+
+Offered when the relay runs with `[endpoint.mailbox] enabled`. A client asks for it with
+`{"t":"hello","v":2}`; the relay answers `v: 2` with `"mailbox"` in `features` and a
+`challenge` (32 random bytes, hex), or `v: 1` when the mailbox is off. Once version 2 is agreed,
+frames may be up to **1 MiB** (mail carries whole envelopes). The rules, passes, stamps and
+frames are the open crate `veasna-mailbox` in this repository.
+
+Formats are those of ImCloud (its SPEC §6.23.2, §6.23.8.5, §6.23.17). Hex is lowercase.
+
+- **Device certificate (200 bytes):** `"imcloud-dcert-v1" ‖ root_pub (32) ‖ device_sign_pub (32) ‖
+  device_enc_pub (32) ‖ seq (8 BE) ‖ issued_at_ms (8 BE) ‖ expires_at_ms (8 BE) ‖ root_sig (64)`,
+  the root's Ed25519 signature over the first 136 bytes.
+- **Mailbox tag:** `SHA-256("imcloud-mailbox-v1\0" ‖ root_pub)`.
+- **Contact pass:** the owner derives `seed = HKDF-SHA256(salt = "imcloud-contact-pass-v1",
+  ikm = owner's root seed, info = contact's root_pub)` (32 bytes) and gives it to the contact;
+  the pass key is the Ed25519 key of that seed. A pass signature over an envelope is
+  `Ed25519(seed, "imcloud-mailbox-pass-v1\0" ‖ envelope id (32))`.
+- **Registration signature:** `Ed25519(device signing key, "imcloud-relay-register-v1\0" ‖
+  relay endpoint id (32) ‖ challenge (32))`, so it is good for one relay and one session only.
+- **Transit stamp:** `{holder, env, ev, at_ms, sig}` with `ev` one of `held`, `fetched`,
+  `forwarded` and `sig = Ed25519(holder key, "imcloud-transit-stamp-v1\0" ‖ holder (32) ‖
+  env id (32) ‖ ev byte (held 1, fetched 2, forwarded 3) ‖ at_ms (8 BE))`. The relay's holder key
+  is its endpoint id.
+
+| Direction | Frame | Meaning |
+|---|---|---|
+| client → relay | `{"t":"register","cert":"…","sig":"…","passes":["…"],"visitor":false}` | Register the caller's own mailbox. `passes` (optional): the public halves of the passes it accepts; absent keeps the earlier list. A new mailbox is secured from the start. `visitor`: a visitor on a local assist relay |
+| relay → client | `{"t":"registered","mailbox":"…","root":"…","expires_after_ms":…,"secured":true,"passes":12}` | The tag, and how long the registration lasts without use (30 days; 1 hour for visitors) |
+| client → relay | `{"t":"put","envelopes":[{…}],"passes":[{"id":"…","pass_pub_hex":"…","sig_hex":"…"}]}` | Leave mail (at most 64 envelopes). Each envelope is a JSON object with at least `id` and `mailbox_tag` (64 hex each); `expires_at_ms`, when set, shortens how long it is kept. Anything else is opaque to the relay |
+| relay → client | `{"t":"put_result","items":[{"id":"…","ok":true,"stamp":{…}}]}` | Per envelope: taken (with the `held` stamp) or refused with a `reason`: `full`, `not_registered`, `no_pass`, `rate_limited`, `invalid`, `duplicate` |
+| client → relay | `{"t":"fetch","mailbox":"…","since_seq":0,"ack":["id",…]}` | Mail after `since_seq` of a mailbox **this session registered**, after deleting the acknowledged ids |
+| client → relay | `{"t":"wait","mailbox":"…","since_seq":0,"wait_ms":25000}` | Like `fetch`, but waits up to 25 s for mail when there is none; answered as soon as mail arrives |
+| relay → client | `{"t":"mail","mailbox":"…","items":[{"seq":…,"envelope":{…},"stamps":[…]}],"next_seq":…}` | Oldest first, at most 200; each fetched envelope gets a `fetched` stamp |
+| client → relay | `{"t":"stamps","ids":["…"]}` | A sender asking where its mail is |
+| relay → client | `{"t":"stamp_list","stamps":[…]}` | The stamps held for those ids (kept 7 days after the mail is gone) |
+
+Rules and limits (defaults):
+
+- Mail is taken only for registered mailboxes. A secured mailbox takes mail under a listed pass
+  (300 an hour per pass), and otherwise only through its **request inbox**: 20 a day per sending
+  endpoint, 60 a day in all.
+- 300 envelopes an hour per mailbox, 2,000 and 32 MiB held per mailbox, 256 KiB per envelope,
+  512 MiB in all, mail kept at most 7 days, 20,000 mailboxes.
+- A registration unused (registered again or fetched) for 30 days is dropped with its mail. On a
+  **local assist** relay (`assist = true`, features include `"assist"`), every registration is a
+  visitor's and lasts one hour after its last use.
+- A client that isn't registered can still `put` and ask for `stamps`; only the owner's session
+  can `fetch` and `wait`.
+
 ## Coming next
 
-The same connection, and the same session, will carry more features. Each will be listed in
-`features`, so clients can rely on one connection rather than several:
-
-- **`mailbox`, the secured mailbox.** Offline mail held by the relay. **Only your contacts can
-  leave you mail, the relay can't tell who your contacts are, and it is on by default.** Each
-  contact holds an anonymous *pass*, a key derived from your identity and theirs. Your mailbox
-  registration lists only the passes' public halves, which are random-looking keys. Each piece
-  of mail is signed with a pass, and the relay accepts it only under a listed pass. Strangers
-  can still send a contact request through a small request inbox with strict limits. Removing a
-  contact drops their pass at your next registration. ImCloud's mailbox helpers already work
-  this way, and the protocol will be specified here when it moves into veasna-relay.
-- **`assist`.** A relay on a shop's or office's LAN that passes mail between visitors in one hop.
+- **`assist`, layer 2.** A local assist relay on a shop's or office's LAN that also relays media
+  and calls in one hop (prototype first).
 
 ## Compatibility rules
 

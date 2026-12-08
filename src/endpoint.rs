@@ -13,19 +13,32 @@
 //! `error` frame (`code: "unknown"`) and the session goes on, so newer clients can probe for
 //! features.
 
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use anyhow::{Context, Result, anyhow, bail};
 use iroh::{Endpoint, RelayMap, RelayMode, RelayUrl, SecretKey, endpoint::presets};
 use serde::{Deserialize, Serialize};
-use tokio::{sync::Semaphore, task::JoinHandle};
+use tokio::{
+    sync::{Notify, Semaphore},
+    task::JoinHandle,
+};
+use veasna_mailbox::{
+    Mailboxes, PutOutcome, hex as mhex,
+    proto::{self, MailItem, MailboxFrame, PutItem},
+    stamp::SeedSigner,
+};
 
 use crate::{access::RelayAccess, config::EndpointSection};
 
 /// ALPN of the ImCloud relay protocol, version 1.
 pub const ALPN: &[u8] = b"imcloud/relay/1";
-/// Protocol version answered in `welcome`.
-pub const VERSION: u32 = 1;
+/// Newest protocol version this relay speaks (2 adds the mailbox; answered only when on).
+pub const VERSION: u32 = 2;
 /// Largest frame (length prefix not counted).
 pub const MAX_FRAME: usize = 16 * 1024;
 /// How often clients should ping (seconds); below iroh's 60 s relay inactivity timeout.
@@ -46,6 +59,9 @@ pub enum Frame {
         features: Vec<String>,
         ping_secs: u64,
         idle_secs: u64,
+        /// Version 2: 32 random bytes (hex) a device signs to register its mailbox in this session.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        challenge: Option<String>,
     },
     /// Client → relay: keep-alive; `n` is echoed.
     Ping {
@@ -61,16 +77,24 @@ pub enum Frame {
     },
 }
 
-/// Features this version offers (listed in `welcome` and in the generated caps).
-pub fn features() -> Vec<String> {
-    vec!["keepalive".into()]
+/// Features on (listed in `welcome` and in the generated caps). `mailbox` needs version 2;
+/// `assist` marks a local assist relay (visitors' mailboxes, an hour each).
+pub fn features(mailbox: bool, assist: bool) -> Vec<String> {
+    let mut f = vec!["keepalive".to_string()];
+    if mailbox {
+        f.push("mailbox".into());
+        if assist {
+            f.push("assist".into());
+        }
+    }
+    f
 }
 
 /// The JSON served at `/imcloud/v1/caps` when no `caps_json` file is configured.
-pub fn caps_json(endpoint_id_hex: &str, relay_url: &str) -> Vec<u8> {
+pub fn caps_json(endpoint_id_hex: &str, relay_url: &str, features: &[String]) -> Vec<u8> {
     serde_json::to_vec(&serde_json::json!({
-        "v": 1,
-        "features": features(),
+        "v": if features.iter().any(|f| f == "mailbox") { 2 } else { 1 },
+        "features": features,
         "endpoint_id": endpoint_id_hex,
         "alpn": String::from_utf8_lossy(ALPN),
         "relay_url": relay_url,
@@ -89,14 +113,37 @@ pub async fn write_frame(send: &mut iroh::endpoint::SendStream, f: &Frame) -> Re
     Ok(())
 }
 
+/// Writes any serialisable frame (up to `max` bytes).
+pub async fn write_json<T: Serialize>(
+    send: &mut iroh::endpoint::SendStream,
+    f: &T,
+    max: usize,
+) -> Result<()> {
+    let body = serde_json::to_vec(f)?;
+    if body.len() > max {
+        bail!("frame too large");
+    }
+    send.write_all(&(body.len() as u32).to_be_bytes()).await?;
+    send.write_all(&body).await?;
+    Ok(())
+}
+
 /// Reads one frame as JSON (`None` when the peer finished the stream).
 pub async fn read_value(recv: &mut iroh::endpoint::RecvStream) -> Result<Option<serde_json::Value>> {
+    read_value_max(recv, MAX_FRAME).await
+}
+
+/// Reads one frame of at most `max` bytes as JSON.
+pub async fn read_value_max(
+    recv: &mut iroh::endpoint::RecvStream,
+    max: usize,
+) -> Result<Option<serde_json::Value>> {
     let mut len = [0u8; 4];
     if recv.read_exact(&mut len).await.is_err() {
         return Ok(None);
     }
     let n = u32::from_be_bytes(len) as usize;
-    if n > MAX_FRAME {
+    if n > max {
         bail!("frame too large");
     }
     let mut body = vec![0u8; n];
@@ -117,7 +164,10 @@ pub struct EndpointHandle {
     pub endpoint: Endpoint,
     /// The relay URL clients reach the endpoint through (`[endpoint] public_url`).
     pub public_url: String,
+    /// The secured mailbox, when `[endpoint.mailbox] enabled`.
+    pub mailbox: Option<Arc<MailboxService>>,
     task: JoinHandle<()>,
+    saver: Option<JoinHandle<()>>,
 }
 
 impl EndpointHandle {
@@ -126,8 +176,22 @@ impl EndpointHandle {
         hex(self.endpoint.id().as_bytes())
     }
 
+    /// The features this endpoint offers.
+    pub fn features(&self) -> Vec<String> {
+        features(
+            self.mailbox.is_some(),
+            self.mailbox.as_ref().is_some_and(|m| m.assist),
+        )
+    }
+
     pub async fn shutdown(self) {
         self.task.abort();
+        if let Some(s) = self.saver {
+            s.abort();
+        }
+        if let Some(m) = &self.mailbox {
+            m.save();
+        }
         self.endpoint.close().await;
     }
 }
@@ -192,6 +256,11 @@ pub async fn spawn(
 ) -> Result<EndpointHandle> {
     let key = load_or_create_key(&cfg.secret_key_file)?;
     access.allow_own(key.public());
+    let mailbox = if cfg.mailbox.enabled {
+        Some(Arc::new(MailboxService::open(&cfg.mailbox, &key)))
+    } else {
+        None
+    };
     let map = RelayMap::empty();
     map.insert(
         local_relay.clone(),
@@ -208,10 +277,12 @@ pub async fn spawn(
     let ep = endpoint.clone();
     let idle = Duration::from_secs(cfg.idle_timeout_secs.max(PING_SECS + 5));
     let sessions = Arc::new(Semaphore::new(cfg.max_sessions.max(1)));
+    let mb = mailbox.clone();
     let task = tokio::spawn(async move {
         while let Some(incoming) = ep.accept().await {
             let access = access.clone();
             let sessions = sessions.clone();
+            let mb = mb.clone();
             tokio::spawn(async move {
                 let Ok(conn) = incoming.await else { return };
                 let peer = conn.remote_id();
@@ -223,84 +294,401 @@ pub async fn spawn(
                     conn.close(2u32.into(), b"too many sessions");
                     return;
                 };
-                if let Err(e) = serve_session(&conn, idle).await {
+                if let Err(e) = serve_session(&conn, idle, mb.as_deref()).await {
                     tracing::debug!(endpoint = %peer.fmt_short(), "session ended: {e:#}");
                 }
                 conn.close(0u32.into(), b"bye");
             });
         }
     });
-    tracing::info!(endpoint_id = %hex(endpoint.id().as_bytes()), "ImCloud relay endpoint on (imcloud/relay/1)");
+    let saver = mailbox.clone().map(|m| {
+        tokio::spawn(async move {
+            let mut t = tokio::time::interval(Duration::from_secs(30));
+            loop {
+                t.tick().await;
+                m.prune_and_save();
+            }
+        })
+    });
+    tracing::info!(
+        endpoint_id = %hex(endpoint.id().as_bytes()),
+        mailbox = mailbox.is_some(),
+        "ImCloud relay endpoint on (imcloud/relay/1)"
+    );
     Ok(EndpointHandle {
         endpoint,
         public_url: cfg.public_url.clone().unwrap_or_default(),
+        mailbox,
         task,
+        saver,
     })
 }
 
-async fn serve_session(conn: &iroh::endpoint::Connection, idle: Duration) -> Result<()> {
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// The secured mailbox of this relay (`veasna-mailbox`), shared by all sessions.
+pub struct MailboxService {
+    store: Mutex<Mailboxes>,
+    /// Woken whenever mail is accepted, so waiting owners get it at once.
+    new_mail: Notify,
+    signer: SeedSigner,
+    relay_id: [u8; 32],
+    pub assist: bool,
+    state_file: PathBuf,
+}
+
+impl MailboxService {
+    /// Opens the store from its snapshot (or empty). Stamps are signed with the endpoint's key.
+    pub fn open(cfg: &crate::config::MailboxSection, key: &SecretKey) -> Self {
+        let limits = cfg.limits();
+        let store = std::fs::read(&cfg.state_file)
+            .ok()
+            .and_then(|b| Mailboxes::restore(&b, limits.clone()))
+            .unwrap_or_else(|| Mailboxes::new(limits));
+        tracing::info!(
+            mailboxes = store.mailbox_count(),
+            mail = store.mail_count(),
+            assist = cfg.assist,
+            "mailbox on"
+        );
+        MailboxService {
+            store: Mutex::new(store),
+            new_mail: Notify::new(),
+            signer: SeedSigner(key.to_bytes()),
+            relay_id: *key.public().as_bytes(),
+            assist: cfg.assist,
+            state_file: cfg.state_file.clone(),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Mailboxes> {
+        self.store.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Mailboxes and envelopes held.
+    pub fn counts(&self) -> (usize, usize) {
+        let s = self.lock();
+        (s.mailbox_count(), s.mail_count())
+    }
+
+    fn prune_and_save(&self) {
+        self.lock().prune(now_ms());
+        self.save();
+    }
+
+    /// Writes the snapshot when something changed (to a temporary file, then renamed).
+    pub fn save(&self) {
+        let snap = {
+            let mut s = self.lock();
+            if !s.is_dirty() {
+                return;
+            }
+            s.snapshot()
+        };
+        let tmp = self.state_file.with_extension("json.tmp");
+        if let Some(dir) = self.state_file.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let r = std::fs::write(&tmp, &snap).and_then(|_| std::fs::rename(&tmp, &self.state_file));
+        if let Err(e) = r {
+            tracing::warn!("cannot save {}: {e}", self.state_file.display());
+        }
+    }
+
+    fn register(
+        &self,
+        cert: &str,
+        sig: &str,
+        passes: Option<&[String]>,
+        visitor: bool,
+        challenge: &[u8; 32],
+    ) -> std::result::Result<MailboxFrame, &'static str> {
+        let now = now_ms();
+        let raw = mhex::decode(cert).ok_or("cert is not hex")?;
+        let c =
+            veasna_mailbox::verify_device_cert(&raw, now).ok_or("invalid or expired device certificate")?;
+        let sig = mhex::decode_array::<64>(sig).ok_or("bad signature")?;
+        let msg = proto::register_msg(&self.relay_id, challenge);
+        if !veasna_mailbox::ed::verify(&c.device_sign_pub, &msg, &sig) {
+            return Err("bad signature");
+        }
+        let r = self
+            .lock()
+            .register(&c, passes, visitor || self.assist, now)
+            .map_err(|_| "this relay holds as many mailboxes as it can")?;
+        Ok(MailboxFrame::Registered {
+            mailbox: r.mailbox_hex,
+            root: r.root_pub_hex,
+            expires_after_ms: r.expires_after_ms,
+            secured: r.secured,
+            passes: r.passes,
+        })
+    }
+
+    fn put(
+        &self,
+        envelopes: Vec<serde_json::Value>,
+        passes: Vec<veasna_mailbox::MailPass>,
+        sender: &str,
+    ) -> Vec<PutItem> {
+        let now = now_ms();
+        let passes: std::collections::HashMap<String, veasna_mailbox::MailPass> = passes
+            .into_iter()
+            .take(proto::MAX_PUT)
+            .map(|p| (p.id.trim().to_lowercase(), p))
+            .collect();
+        let mut out = Vec::new();
+        let mut any = false;
+        {
+            let mut s = self.lock();
+            for e in envelopes.into_iter().take(proto::MAX_PUT) {
+                let id = e
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_lowercase();
+                let item = match s.put(e, passes.get(&id), sender, Some(&self.signer), now) {
+                    PutOutcome::Accepted { stamp } => {
+                        any = true;
+                        PutItem {
+                            id,
+                            ok: true,
+                            reason: String::new(),
+                            stamp,
+                        }
+                    }
+                    PutOutcome::Refused(r) => PutItem {
+                        id,
+                        ok: false,
+                        reason: r.as_str().into(),
+                        stamp: None,
+                    },
+                };
+                out.push(item);
+            }
+        }
+        if any {
+            self.new_mail.notify_waiters();
+        }
+        out
+    }
+
+    fn fetch(
+        &self,
+        mailbox: &str,
+        since_seq: u64,
+        ack: &[String],
+    ) -> std::result::Result<MailboxFrame, &'static str> {
+        let (mail, next) = self
+            .lock()
+            .fetch(
+                mailbox,
+                since_seq,
+                proto::MAX_FETCH,
+                ack,
+                Some(&self.signer),
+                now_ms(),
+            )
+            .map_err(|_| "not a registered mailbox")?;
+        let items = mail
+            .into_iter()
+            .map(|m| MailItem {
+                seq: m.seq,
+                envelope: m.envelope,
+                stamps: m.stamps,
+            })
+            .collect();
+        Ok(MailboxFrame::Mail {
+            mailbox: mailbox.trim().to_lowercase(),
+            items,
+            next_seq: next,
+        })
+    }
+}
+
+fn err(code: &str, message: &str) -> serde_json::Value {
+    serde_json::to_value(Frame::Error {
+        code: code.into(),
+        message: message.into(),
+    })
+    .unwrap_or_default()
+}
+
+async fn serve_session(
+    conn: &iroh::endpoint::Connection,
+    idle: Duration,
+    mailbox: Option<&MailboxService>,
+) -> Result<()> {
     let (mut send, mut recv) = tokio::time::timeout(idle, conn.accept_bi())
         .await
         .context("no stream")??;
+    let sender = hex(conn.remote_id().as_bytes());
+    // Random per session; a registration signature is bound to it and to this relay.
+    let challenge: [u8; 32] = SecretKey::generate().to_bytes();
+    let mut version = 1u32;
+    let mut own: HashSet<String> = HashSet::new();
     loop {
-        let v = match tokio::time::timeout(idle, read_value(&mut recv)).await {
+        let max = if version >= proto::MAILBOX_VERSION {
+            proto::MAX_FRAME_V2
+        } else {
+            MAX_FRAME
+        };
+        let v = match tokio::time::timeout(idle, read_value_max(&mut recv, max)).await {
             Err(_) => bail!("idle"),
             Ok(r) => match r? {
                 Some(v) => v,
                 None => return Ok(()),
             },
         };
-        let reply = match serde_json::from_value::<Frame>(v.clone()) {
-            Ok(Frame::Hello { .. }) => Frame::Welcome {
-                v: VERSION,
-                features: features(),
-                ping_secs: PING_SECS,
-                idle_secs: idle.as_secs(),
-            },
-            Ok(Frame::Ping { n }) => Frame::Pong { n },
-            Ok(_) => Frame::Error {
-                code: "unexpected".into(),
-                message: "not a client frame".into(),
-            },
-            Err(_) => Frame::Error {
-                code: "unknown".into(),
-                message: format!(
-                    "unknown frame {}",
-                    v.get("t").and_then(|t| t.as_str()).unwrap_or("?")
+        let reply: serde_json::Value = match serde_json::from_value::<Frame>(v.clone()) {
+            Ok(Frame::Hello { v: asked }) => {
+                let top = if mailbox.is_some() { VERSION } else { 1 };
+                version = asked.clamp(1, top);
+                serde_json::to_value(Frame::Welcome {
+                    v: version,
+                    features: features(
+                        version >= proto::MAILBOX_VERSION,
+                        mailbox.is_some_and(|m| m.assist),
+                    ),
+                    ping_secs: PING_SECS,
+                    idle_secs: idle.as_secs(),
+                    challenge: (version >= proto::MAILBOX_VERSION).then(|| hex(&challenge)),
+                })?
+            }
+            Ok(Frame::Ping { n }) => serde_json::to_value(Frame::Pong { n })?,
+            Ok(_) => err("unexpected", "not a client frame"),
+            Err(_) => match (
+                mailbox,
+                version >= proto::MAILBOX_VERSION,
+                serde_json::from_value::<MailboxFrame>(v.clone()),
+            ) {
+                (Some(mb), true, Ok(f)) => match f {
+                    MailboxFrame::Register {
+                        cert,
+                        sig,
+                        passes,
+                        visitor,
+                    } => match mb.register(&cert, &sig, passes.as_deref(), visitor, &challenge) {
+                        Ok(r) => {
+                            if let MailboxFrame::Registered { mailbox, .. } = &r {
+                                own.insert(mailbox.clone());
+                            }
+                            serde_json::to_value(r)?
+                        }
+                        Err(m) => err("refused", m),
+                    },
+                    MailboxFrame::Put { envelopes, passes } => {
+                        serde_json::to_value(MailboxFrame::PutResult {
+                            items: mb.put(envelopes, passes, &sender),
+                        })?
+                    }
+                    MailboxFrame::Fetch {
+                        mailbox: m,
+                        since_seq,
+                        ack,
+                    } if own.contains(&m.trim().to_lowercase()) => match mb.fetch(&m, since_seq, &ack) {
+                        Ok(f) => serde_json::to_value(f)?,
+                        Err(e) => err("refused", e),
+                    },
+                    MailboxFrame::Wait {
+                        mailbox: m,
+                        since_seq,
+                        wait_ms,
+                    } if own.contains(&m.trim().to_lowercase()) => {
+                        let deadline = tokio::time::Instant::now()
+                            + Duration::from_millis(wait_ms.min(proto::MAX_WAIT_MS));
+                        loop {
+                            let woke = mb.new_mail.notified();
+                            tokio::pin!(woke);
+                            woke.as_mut().enable();
+                            let f = match mb.fetch(&m, since_seq, &[]) {
+                                Ok(f) => f,
+                                Err(e) => break err("refused", e),
+                            };
+                            let has = matches!(&f, MailboxFrame::Mail { items, .. } if !items.is_empty());
+                            if has || tokio::time::Instant::now() >= deadline {
+                                break serde_json::to_value(f)?;
+                            }
+                            let _ = tokio::time::timeout_at(deadline, woke).await;
+                        }
+                    }
+                    MailboxFrame::Fetch { .. } | MailboxFrame::Wait { .. } => {
+                        err("forbidden", "register this mailbox in this session first")
+                    }
+                    MailboxFrame::Stamps { ids } => {
+                        let stamps = mb.lock().stamps(&ids);
+                        serde_json::to_value(MailboxFrame::StampList { stamps })?
+                    }
+                    _ => err("unexpected", "not a client frame"),
+                },
+                _ => err(
+                    "unknown",
+                    &format!(
+                        "unknown frame {}",
+                        v.get("t").and_then(|t| t.as_str()).unwrap_or("?")
+                    ),
                 ),
             },
         };
-        write_frame(&mut send, &reply).await?;
+        write_json(&mut send, &reply, max.max(proto::MAX_FRAME_V2)).await?;
     }
 }
 
-/// Client side of a keep-alive session, for apps and for tests.
+/// Client side of a session (keep-alive, and on version 2 the mailbox), for apps and tests.
 pub struct KeepAlive {
     pub conn: iroh::endpoint::Connection,
     send: iroh::endpoint::SendStream,
     recv: iroh::endpoint::RecvStream,
     pub welcome: Frame,
     n: u64,
+    max: usize,
 }
 
 impl KeepAlive {
-    /// Opens a session on an established connection (ALPN [`ALPN`]) and says hello.
+    /// Opens a version-1 (keep-alive only) session on an established connection (ALPN [`ALPN`]).
     pub async fn open(conn: iroh::endpoint::Connection) -> Result<Self> {
+        Self::open_v(conn, 1).await
+    }
+
+    /// Opens a session asking for version `v`; `welcome` says which one the relay picked.
+    pub async fn open_v(conn: iroh::endpoint::Connection, v: u32) -> Result<Self> {
         let (mut send, mut recv) = conn.open_bi().await?;
-        write_frame(&mut send, &Frame::Hello { v: VERSION }).await?;
+        write_frame(&mut send, &Frame::Hello { v }).await?;
         let welcome = read_frame(&mut recv)
             .await?
             .ok_or_else(|| anyhow!("closed before welcome"))?;
-        if !matches!(welcome, Frame::Welcome { .. }) {
+        let Frame::Welcome { v: agreed, .. } = &welcome else {
             bail!("expected welcome, got {welcome:?}");
-        }
+        };
+        let max = if *agreed >= proto::MAILBOX_VERSION {
+            proto::MAX_FRAME_V2
+        } else {
+            MAX_FRAME
+        };
         Ok(Self {
             conn,
             send,
             recv,
             welcome,
             n: 0,
+            max,
         })
+    }
+
+    /// The registration challenge of a version-2 session.
+    pub fn challenge(&self) -> Option<[u8; 32]> {
+        match &self.welcome {
+            Frame::Welcome {
+                challenge: Some(c), ..
+            } => mhex::decode_array::<32>(c),
+            _ => None,
+        }
     }
 
     /// One ping; returns the round trip.
@@ -316,9 +704,22 @@ impl KeepAlive {
 
     /// Sends a raw frame and reads the answer (to probe for features).
     pub async fn request(&mut self, v: &serde_json::Value) -> Result<serde_json::Value> {
-        let body = serde_json::to_vec(v)?;
-        self.send.write_all(&(body.len() as u32).to_be_bytes()).await?;
-        self.send.write_all(&body).await?;
-        read_value(&mut self.recv).await?.ok_or_else(|| anyhow!("closed"))
+        write_json(&mut self.send, v, self.max).await?;
+        read_value_max(&mut self.recv, self.max)
+            .await?
+            .ok_or_else(|| anyhow!("closed"))
+    }
+
+    /// Sends a mailbox frame and reads the answer (an `error` frame becomes an error).
+    pub async fn mailbox(&mut self, f: &MailboxFrame) -> Result<MailboxFrame> {
+        let v = self.request(&serde_json::to_value(f)?).await?;
+        if v.get("t").and_then(|t| t.as_str()) == Some("error") {
+            bail!(
+                "{}: {}",
+                v["code"].as_str().unwrap_or("?"),
+                v["message"].as_str().unwrap_or("")
+            );
+        }
+        Ok(serde_json::from_value(v)?)
     }
 }
