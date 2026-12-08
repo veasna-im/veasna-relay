@@ -1,0 +1,260 @@
+//! The secured mailbox over the ImCloud relay protocol, version 2: an owner registers with a
+//! device certificate and contact passes, a contact leaves mail under a pass, a stranger only
+//! reaches the request inbox, the owner waits for mail and gets it at once, and both sides see
+//! signed transit stamps. Mail survives a restart.
+
+use std::{sync::Arc, time::Duration};
+
+use iroh::{
+    Endpoint, EndpointAddr, RelayMap, RelayMode, RelayUrl, SecretKey, TransportAddr, endpoint::presets,
+};
+use veasna_mailbox::{
+    MailPass, StampEvent,
+    cert::sign_device_cert,
+    derive_pass_seed, hex, mailbox_tag, pass_public,
+    proto::{MailboxFrame, sign_register},
+};
+use veasna_relay::{
+    AccessMode, Config,
+    endpoint::{ALPN, Frame, KeepAlive},
+};
+
+async fn client(key: SecretKey, relay: &RelayUrl) -> Endpoint {
+    let map = RelayMap::empty();
+    map.insert(
+        relay.clone(),
+        Arc::new(iroh_relay::RelayConfig::new(relay.clone(), None)),
+    );
+    Endpoint::builder(presets::Minimal)
+        .secret_key(key)
+        .relay_mode(RelayMode::Custom(map))
+        .clear_ip_transports()
+        .bind()
+        .await
+        .unwrap()
+}
+
+fn config(dir: &std::path::Path) -> Config {
+    let mut cfg = Config::default();
+    cfg.relay.http_bind = ([127, 0, 0, 1], 0).into();
+    cfg.status.enabled = false;
+    cfg.access.mode = AccessMode::Open;
+    cfg.limits.client_rx_bytes_per_second = 10_000_000;
+    cfg.endpoint.enabled = true;
+    cfg.endpoint.secret_key_file = dir.join("endpoint.key");
+    cfg.endpoint.mailbox.enabled = true;
+    cfg.endpoint.mailbox.state_file = dir.join("mailbox.json");
+    cfg
+}
+
+async fn session(relay: &veasna_relay::RunningRelay, url: &RelayUrl, v: u32) -> (Endpoint, KeepAlive) {
+    let own = relay.endpoint().unwrap();
+    tokio::time::timeout(Duration::from_secs(10), own.endpoint.online())
+        .await
+        .expect("online");
+    let c = client(SecretKey::generate(), url).await;
+    let target = EndpointAddr {
+        id: own.endpoint.id(),
+        addrs: [TransportAddr::Relay(url.clone())].into(),
+    };
+    let conn = tokio::time::timeout(Duration::from_secs(15), c.connect(target, ALPN))
+        .await
+        .unwrap()
+        .unwrap();
+    let s = KeepAlive::open_v(conn, v).await.unwrap();
+    (c, s)
+}
+
+fn envelope(id: u8, tag: &str) -> serde_json::Value {
+    serde_json::json!({"v": 1, "id": hex::encode(&[id; 32]), "mailbox_tag": tag, "ciphertext": "aa"})
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn secured_mailbox_round_trip() {
+    let dir = tempfile::tempdir().unwrap();
+    let relay = veasna_relay::start(&config(dir.path())).await.unwrap();
+    let url: RelayUrl = format!("http://{}", relay.http_addr().unwrap()).parse().unwrap();
+    let relay_id = *relay.endpoint().unwrap().endpoint.id().as_bytes();
+
+    // Bob: root seed 10, device signing seed 11.
+    let bob_root_seed = [10u8; 32];
+    let bob_root = veasna_mailbox::ed::public(&bob_root_seed);
+    let cert = sign_device_cert(
+        &bob_root_seed,
+        &veasna_mailbox::ed::public(&[11; 32]),
+        &[12; 32],
+        1,
+        0,
+        0,
+    );
+    let tag = hex::encode(&mailbox_tag(&bob_root));
+    let alice_root = veasna_mailbox::ed::public(&[20; 32]);
+    let pass_seed = derive_pass_seed(&bob_root_seed, &alice_root);
+
+    // A version-1 client still gets plain keep-alive.
+    let (c1, mut old) = session(&relay, &url, 1).await;
+    assert!(matches!(
+        &old.welcome,
+        Frame::Welcome {
+            v: 1,
+            challenge: None,
+            ..
+        }
+    ));
+    let r = old
+        .request(&serde_json::json!({"t": "fetch", "mailbox": tag}))
+        .await
+        .unwrap();
+    assert_eq!(r["code"], "unknown", "mailbox frames need version 2");
+
+    let (cb, mut bob) = session(&relay, &url, 2).await;
+    let Frame::Welcome { v, features, .. } = &bob.welcome else {
+        panic!()
+    };
+    assert_eq!(*v, 2);
+    assert!(features.iter().any(|f| f == "mailbox"));
+    let challenge = bob.challenge().unwrap();
+
+    // A signature over another challenge is refused.
+    let wrong = sign_register(&[11; 32], &relay_id, &[0; 32]);
+    let refused = bob
+        .mailbox(&MailboxFrame::Register {
+            cert: hex::encode(&cert),
+            sig: wrong,
+            passes: None,
+            visitor: false,
+        })
+        .await;
+    assert!(refused.is_err());
+    let reg = bob
+        .mailbox(&MailboxFrame::Register {
+            cert: hex::encode(&cert),
+            sig: sign_register(&[11; 32], &relay_id, &challenge),
+            passes: Some(vec![hex::encode(&pass_public(&pass_seed))]),
+            visitor: false,
+        })
+        .await
+        .unwrap();
+    let MailboxFrame::Registered {
+        mailbox,
+        secured,
+        passes,
+        ..
+    } = reg
+    else {
+        panic!()
+    };
+    assert_eq!(mailbox, tag);
+    assert!(secured);
+    assert_eq!(passes, 1);
+
+    // Bob waits; Alice leaves mail under her pass and Bob gets it at once.
+    let waiter = tokio::spawn(async move {
+        let r = bob
+            .mailbox(&MailboxFrame::Wait {
+                mailbox: tag.clone(),
+                since_seq: 0,
+                wait_ms: 20_000,
+            })
+            .await
+            .unwrap();
+        (bob, tag, r)
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (ca, mut alice) = session(&relay, &url, 2).await;
+    let id = hex::encode(&[1; 32]);
+    let put = alice
+        .mailbox(&MailboxFrame::Put {
+            envelopes: vec![envelope(1, &hex::encode(&mailbox_tag(&bob_root)))],
+            passes: vec![MailPass::new(&pass_seed, &id).unwrap()],
+        })
+        .await
+        .unwrap();
+    let MailboxFrame::PutResult { items } = put else {
+        panic!()
+    };
+    assert!(items[0].ok, "{items:?}");
+    let held = items[0].stamp.clone().unwrap();
+    assert!(held.verify() && held.ev == StampEvent::Held);
+    assert_eq!(held.holder, hex::encode(&relay_id));
+
+    let t0 = std::time::Instant::now();
+    let (mut bob, tag, got) = waiter.await.unwrap();
+    assert!(t0.elapsed() < Duration::from_secs(5), "instant hand-over");
+    let MailboxFrame::Mail { items, next_seq, .. } = got else {
+        panic!()
+    };
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].envelope["id"], id);
+    assert!(
+        items[0]
+            .stamps
+            .iter()
+            .any(|s| s.ev == StampEvent::Fetched && s.verify())
+    );
+
+    // A stranger without a pass reaches only the request inbox (20 a day from one sender).
+    let mut ok = 0;
+    for i in 0..22u8 {
+        let MailboxFrame::PutResult { items } = alice
+            .mailbox(&MailboxFrame::Put {
+                envelopes: vec![envelope(100 + i, &tag)],
+                passes: vec![],
+            })
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        ok += items[0].ok as u32;
+    }
+    assert_eq!(ok, 20);
+
+    // The sender asks where its first message is.
+    let MailboxFrame::StampList { stamps } = alice
+        .mailbox(&MailboxFrame::Stamps {
+            ids: vec![id.clone()],
+        })
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(stamps.len(), 2);
+
+    // Alice can't read Bob's mailbox.
+    assert!(
+        alice
+            .mailbox(&MailboxFrame::Fetch {
+                mailbox: tag.clone(),
+                since_seq: 0,
+                ack: vec![]
+            })
+            .await
+            .is_err()
+    );
+
+    // Bob acknowledges the first; the rest survive a restart.
+    let MailboxFrame::Mail { items, .. } = bob
+        .mailbox(&MailboxFrame::Fetch {
+            mailbox: tag.clone(),
+            since_seq: next_seq,
+            ack: vec![id.clone()],
+        })
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(items.len(), 20);
+    for c in [c1, cb, ca] {
+        c.close().await;
+    }
+    relay.shutdown().await;
+    let relay = veasna_relay::start(&config(dir.path())).await.unwrap();
+    assert_eq!(
+        relay.endpoint().unwrap().mailbox.as_ref().unwrap().counts(),
+        (1, 20)
+    );
+    relay.shutdown().await;
+}

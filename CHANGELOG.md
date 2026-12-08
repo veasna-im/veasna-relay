@@ -7,6 +7,17 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- **The secured mailbox** (`[endpoint.mailbox]`, protocol version 2, documented in
+  `PROTOCOL.md`): offline mail that only the owner's contacts can leave, proven by anonymous
+  contact passes, plus a small request inbox for strangers. `register` (device certificate and a
+  signature bound to the relay and the session), `put`, `fetch`, `wait` (instant hand-over),
+  `stamps`. Mail survives restarts (`state_file`, saved every 30 s and on shutdown). `assist =
+  true` makes it a local assist relay where visitors' registrations last one hour.
+- **Signed transit stamps**: the relay signs `held` and `fetched` with its endpoint key, returned
+  with the mail and to senders on request.
+- New open crate `veasna-mailbox` (`crates/veasna-mailbox`): passes, certificates, stamps, the
+  store with its limits and the mailbox frames, with no networking so apps (also wasm) and
+  ImCloud's Mini LAN Agent link the same code.
 - Optional `[endpoint]` section: the relay runs an iroh endpoint of its own speaking the open
   ImCloud relay protocol `imcloud/relay/1` (documented in `PROTOCOL.md`). Version 1 carries
   keep-alive sessions (`hello` / `welcome`, `ping` / `pong` every 25 s, idle sessions closed

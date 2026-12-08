@@ -1,0 +1,18 @@
+[package]
+name = "veasna-mailbox"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91"
+description = "The open secured mailbox of veasna-relay: contact passes, limits, transit stamps and the mailbox frames"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/veasna-im/veasna-relay"
+publish = false
+
+# Kept small and free of networking so ImCloud's app core (also built for wasm32) can link it:
+# the relay and the Mini LAN Agent add their own transport around it.
+[dependencies]
+ed25519-dalek = { version = "3", default-features = false, features = ["fast", "zeroize"] }
+hkdf = "0.13"
+sha2 = "0.11"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

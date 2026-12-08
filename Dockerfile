@@ -23,6 +23,7 @@ ENV CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=x86_64-linux-gnu-gcc \
 WORKDIR /src
 COPY Cargo.toml Cargo.lock rustfmt.toml ./
 COPY src ./src
+COPY crates ./crates
 COPY tests ./tests
 COPY config.example.toml ./
 RUN T="$(cat /rust-target)" \

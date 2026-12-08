@@ -28,7 +28,8 @@ their IP addresses and how much traffic they send. `veasna-relay` wraps the upst
   own that speaks the open [ImCloud relay protocol](PROTOCOL.md) (`imcloud/relay/1`). Version 1
   carries keep-alive sessions, so a client that relies on this relay alone stays reachable (iroh
   drops an idle relay connection after 60 s). The endpoint is announced in the generated
-  `/imcloud/v1/caps`, and it admits exactly the clients the relay admits.
+  `/imcloud/v1/caps`, and it admits exactly the clients the relay admits. Version 2 adds the
+  secured mailbox (below).
 - **`/healthz`.** Reports counters only (including `tls`, `quic`, and per-source list counts),
   never endpoint IDs, and binds to localhost by default. Optional Prometheus metrics come from
   iroh-relay.
@@ -37,15 +38,27 @@ their IP addresses and how much traffic they send. `veasna-relay` wraps the upst
 It speaks the standard iroh 1.5 relay protocol: clients add its URL to their relay map like
 any other iroh relay.
 
-## Coming next: the secured mailbox
+## The secured mailbox: only your contacts can leave you mail
 
-veasna-relay will also hold offline mail, and **only your contacts can leave you mail**. Each
-contact holds an anonymous pass derived from your identity and theirs. Your mailbox lists only
-the passes' public halves, which are random-looking keys, so **the relay can't tell who your
-contacts are**. Mail signed with a listed pass gets in; strangers can only send a contact
-request through a small, rate-limited request inbox. Removing a contact cuts them off. It is
-**on by default**. ImCloud's mailbox helpers already work this way; it moves into veasna-relay
-next, on the same `imcloud/relay/1` connection as the keep-alive. See [PROTOCOL.md](PROTOCOL.md).
+veasna-relay can hold offline mail while your devices are away (`[endpoint.mailbox]`), and it
+is **secured by default**:
+
+- **Only your contacts can leave you mail.** When you approve someone, your app gives them an
+  anonymous *contact pass*, a key derived from your identity and theirs. Each piece of mail
+  they leave is signed with it, and the relay takes mail only under a pass your mailbox lists.
+- **The relay can't tell who your contacts are.** Your mailbox lists only the passes' public
+  halves: random-looking keys, with no names and no identity keys. Mail itself is sealed end to
+  end; the relay can't read it or see who sent it.
+- **Strangers get a small request inbox**, for contact requests only (20 a day per sender, 60
+  a day in all). Removing a contact drops their pass at your next registration, and their mail
+  is refused from then on.
+- **Signed transit stamps.** The relay signs when it took each message and when your device
+  fetched it, so the sender's app can show where a message waited, never who you are.
+- **One connection.** The mailbox runs on the same `imcloud/relay/1` session as the
+  keep-alive, and a waiting device gets new mail at once.
+
+The open crate [`veasna-mailbox`](crates/veasna-mailbox) holds the rules, passes, stamps and
+frames; ImCloud's Mini LAN Agent links the same crate. The protocol is in [PROTOCOL.md](PROTOCOL.md).
 
 ## Quick start
 

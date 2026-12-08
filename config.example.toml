@@ -49,6 +49,15 @@ http_bind = "[::]:80"
 # public_url = "https://relay.example.com/relay"           # the URL clients use
 # max_sessions = 20000
 # idle_timeout_secs = 90
+#
+# The secured mailbox (protocol version 2): offline mail that only your contacts can leave.
+# [endpoint.mailbox]
+# enabled = false
+# state_file = "/var/lib/veasna-relay/mailbox.json"
+# assist = false          # local assist on a shop's/office's LAN: visitors' mailboxes last 1 h
+# max_mailboxes = 20000
+# max_total_mib = 512
+# mail_ttl_days = 7
 
 [access]
 # "allowlist": only listed endpoint IDs may use the relay (default).
