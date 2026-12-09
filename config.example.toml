@@ -59,11 +59,25 @@ http_bind = "[::]:80"
 # max_total_mib = 512
 # mail_ttl_days = 7
 
+# Rendezvous slots (protocol version 3): two apps sharing a short pairing code meet here.
+# Give each relay its own range of slot numbers (0-999) and list it in the signed relay list.
+# [endpoint.rendezvous]
+# enabled = false
+# slots = "0-999"
+# ttl_secs = 180
+# limit_window_secs = 600
+# opens_per_client = 5     # per IP and per endpoint, per window
+# joins_per_client = 10
+# joins_per_minute = 120   # everyone together
+
 [access]
 # "allowlist": only listed endpoint IDs may use the relay (default).
 # "denylist":  everyone except listed endpoint IDs.
 # "open":      everyone (rate limits are then mandatory).
 mode = "allowlist"
+# Behind your own proxy (nginx) that replaces X-Forwarded-For with the client's address, take the
+# client address from it (per-client limits). The built-in front ([files] enabled) does this itself.
+# trust_forwarded_for = false
 # One endpoint ID per line (hex or base32), '#' for comments. Reloaded when the file
 # changes and on SIGHUP. A file with errors is ignored and the previous list kept.
 list_file = "/etc/veasna-relay/endpoints.txt"

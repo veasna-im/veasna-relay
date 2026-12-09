@@ -129,6 +129,34 @@ Rules and limits (defaults):
 - A client that isn't registered can still `put` and ask for `stamps`; only the owner's session
   can `fetch` and `wait`.
 
+## Version 3: rendezvous slots (`rendezvous`)
+
+Offered with `[endpoint.rendezvous] enabled = true`. Two apps that share a short code meet here:
+the code names a **slot** (a number this relay handed out) and carries a secret that only the two
+apps know. They run a PAKE through the slot, so the relay passes bytes it can't read or change
+undetected, and then swap whatever they like (ImCloud: signed contact cards). Ranges: each relay
+hands out numbers from its own range (`slots = "450-899"`), which ImCloud's signed relay list
+names (`rdv_slots`), so an app knows which relay a code belongs to.
+
+| Direction | Frame | Meaning |
+|---|---|---|
+| client → relay | `{"t":"rdv_open"}` | Open a slot; a session holds one (a new open cancels the last) |
+| relay → client | `{"t":"rdv_slot","slot":482,"expires_secs":180}` | The number to read out with the secret |
+| client → relay | `{"t":"rdv_join","slot":482}` | Join a slot someone read out |
+| relay → client | `{"t":"rdv_joined","slot":482}` | Joined. Only the first join is taken: a later one is refused and **closes** the slot (`second_join`) |
+| client → relay | `{"t":"rdv_send","slot":482,"data":"base64"}` | Pass `data` (≤ 6 KiB of text) to the other side; at most 8 per side; only after a join |
+| client → relay | `{"t":"rdv_wait","slot":482,"wait_ms":30000,"joined":false}` | Wait (≤ 30 s) for messages, a close, or a join the client hasn't seen (`joined: false`) |
+| relay → client | `{"t":"rdv_data","slot":482,"joined":true,"items":["…"],"closed":"done"}` | What arrived; `closed` once the slot is gone: `done`, `wrong_code`, `cancel`, `timeout`, `left`, `second_join` |
+| client → relay | `{"t":"rdv_close","slot":482,"reason":"done"}` | Close it (`done`, `wrong_code`, `cancel`) |
+| relay → client | `{"t":"rdv_ok","slot":482}` | Taken |
+
+Errors: `no_such_slot` (unknown, closed, expired, or not this session's), `rate_limited`, `full`,
+`invalid`. Rules and limits (defaults): a slot lasts `ttl_secs` (180) and its number isn't handed
+out again before then, even once closed; a session that ends closes its slots (`left`); per client
+IP and per endpoint, 5 opens and 10 joins per 10 minutes; 120 joins a minute in all. Slots are
+kept in memory only. The client IP is the one the relay saw when the client connected (from
+`X-Forwarded-For` behind the built-in front or a trusted proxy).
+
 ## Coming next
 
 - **`assist`, layer 2.** A local assist relay on a shop's or office's LAN that also relays media

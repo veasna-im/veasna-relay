@@ -33,12 +33,17 @@ use veasna_mailbox::{
     stamp::SeedSigner,
 };
 
-use crate::{access::RelayAccess, config::EndpointSection};
+use crate::{
+    access::RelayAccess,
+    config::EndpointSection,
+    rendezvous::{MAX_WAIT_MS as RDV_MAX_WAIT_MS, RENDEZVOUS_VERSION, RdvFrame, Rendezvous},
+};
 
 /// ALPN of the ImCloud relay protocol, version 1.
 pub const ALPN: &[u8] = b"imcloud/relay/1";
-/// Newest protocol version this relay speaks (2 adds the mailbox; answered only when on).
-pub const VERSION: u32 = 2;
+/// Newest protocol version this relay speaks (2 adds the mailbox, 3 rendezvous slots; each
+/// answered only when on).
+pub const VERSION: u32 = 3;
 /// Largest frame (length prefix not counted).
 pub const MAX_FRAME: usize = 16 * 1024;
 /// How often clients should ping (seconds); below iroh's 60 s relay inactivity timeout.
@@ -78,8 +83,9 @@ pub enum Frame {
 }
 
 /// Features on (listed in `welcome` and in the generated caps). `mailbox` needs version 2;
-/// `assist` marks a local assist relay (visitors' mailboxes, an hour each).
-pub fn features(mailbox: bool, assist: bool) -> Vec<String> {
+/// `assist` marks a local assist relay (visitors' mailboxes, an hour each); `rendezvous` needs
+/// version 3.
+pub fn features(mailbox: bool, assist: bool, rendezvous: bool) -> Vec<String> {
     let mut f = vec!["keepalive".to_string()];
     if mailbox {
         f.push("mailbox".into());
@@ -87,13 +93,28 @@ pub fn features(mailbox: bool, assist: bool) -> Vec<String> {
             f.push("assist".into());
         }
     }
+    if rendezvous {
+        f.push("rendezvous".into());
+    }
     f
+}
+
+/// The newest version a relay with these features answers.
+fn top_version(mailbox: bool, rendezvous: bool) -> u32 {
+    if rendezvous {
+        RENDEZVOUS_VERSION
+    } else if mailbox {
+        proto::MAILBOX_VERSION
+    } else {
+        1
+    }
 }
 
 /// The JSON served at `/imcloud/v1/caps` when no `caps_json` file is configured.
 pub fn caps_json(endpoint_id_hex: &str, relay_url: &str, features: &[String]) -> Vec<u8> {
+    let has = |n: &str| features.iter().any(|f| f == n);
     serde_json::to_vec(&serde_json::json!({
-        "v": if features.iter().any(|f| f == "mailbox") { 2 } else { 1 },
+        "v": top_version(has("mailbox"), has("rendezvous")),
         "features": features,
         "endpoint_id": endpoint_id_hex,
         "alpn": String::from_utf8_lossy(ALPN),
@@ -166,6 +187,8 @@ pub struct EndpointHandle {
     pub public_url: String,
     /// The secured mailbox, when `[endpoint.mailbox] enabled`.
     pub mailbox: Option<Arc<MailboxService>>,
+    /// Rendezvous slots, when `[endpoint.rendezvous] enabled`.
+    pub rendezvous: Option<Arc<Rendezvous>>,
     task: JoinHandle<()>,
     saver: Option<JoinHandle<()>>,
 }
@@ -181,6 +204,7 @@ impl EndpointHandle {
         features(
             self.mailbox.is_some(),
             self.mailbox.as_ref().is_some_and(|m| m.assist),
+            self.rendezvous.is_some(),
         )
     }
 
@@ -261,6 +285,10 @@ pub async fn spawn(
     } else {
         None
     };
+    let rendezvous = cfg
+        .rendezvous
+        .enabled
+        .then(|| Arc::new(Rendezvous::new(&cfg.rendezvous)));
     let map = RelayMap::empty();
     map.insert(
         local_relay.clone(),
@@ -278,11 +306,15 @@ pub async fn spawn(
     let idle = Duration::from_secs(cfg.idle_timeout_secs.max(PING_SECS + 5));
     let sessions = Arc::new(Semaphore::new(cfg.max_sessions.max(1)));
     let mb = mailbox.clone();
+    let rdv = rendezvous.clone();
+    let next_session = Arc::new(std::sync::atomic::AtomicU64::new(1));
     let task = tokio::spawn(async move {
         while let Some(incoming) = ep.accept().await {
             let access = access.clone();
             let sessions = sessions.clone();
             let mb = mb.clone();
+            let rdv = rdv.clone();
+            let id = next_session.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             tokio::spawn(async move {
                 let Ok(conn) = incoming.await else { return };
                 let peer = conn.remote_id();
@@ -294,8 +326,17 @@ pub async fn spawn(
                     conn.close(2u32.into(), b"too many sessions");
                     return;
                 };
-                if let Err(e) = serve_session(&conn, idle, mb.as_deref()).await {
+                let ctx = SessionCtx {
+                    id,
+                    mailbox: mb.as_deref(),
+                    rendezvous: rdv.as_deref(),
+                    client_ip: access.client_ip(&peer),
+                };
+                if let Err(e) = serve_session(&conn, idle, &ctx).await {
                     tracing::debug!(endpoint = %peer.fmt_short(), "session ended: {e:#}");
+                }
+                if let Some(r) = &rdv {
+                    r.session_ended(id);
                 }
                 conn.close(0u32.into(), b"bye");
             });
@@ -313,12 +354,14 @@ pub async fn spawn(
     tracing::info!(
         endpoint_id = %hex(endpoint.id().as_bytes()),
         mailbox = mailbox.is_some(),
+        rendezvous = rendezvous.is_some(),
         "ImCloud relay endpoint on (imcloud/relay/1)"
     );
     Ok(EndpointHandle {
         endpoint,
         public_url: cfg.public_url.clone().unwrap_or_default(),
         mailbox,
+        rendezvous,
         task,
         saver,
     })
@@ -537,11 +580,73 @@ fn err(code: &str, message: &str) -> serde_json::Value {
     .unwrap_or_default()
 }
 
+/// What a session works with.
+struct SessionCtx<'a> {
+    /// Unique per session (rendezvous sides are bound to it).
+    id: u64,
+    mailbox: Option<&'a MailboxService>,
+    rendezvous: Option<&'a Rendezvous>,
+    /// Where the client connected from, when the relay knows (trusted front).
+    client_ip: Option<std::net::IpAddr>,
+}
+
+/// Answers one rendezvous frame (a `rdv_wait` waits for the other side, up to its `wait_ms`).
+async fn rendezvous_frame(
+    r: &Rendezvous,
+    ctx: &SessionCtx<'_>,
+    sender: &str,
+    f: RdvFrame,
+) -> serde_json::Value {
+    let mut clients = vec![format!("id:{sender}")];
+    if let Some(ip) = ctx.client_ip {
+        clients.push(format!("ip:{ip}"));
+    }
+    let out = match f {
+        RdvFrame::RdvOpen {} => r.open(ctx.id, &clients),
+        RdvFrame::RdvJoin { slot } => r.join(ctx.id, slot, &clients),
+        RdvFrame::RdvSend { slot, data } => r.send(ctx.id, slot, data),
+        RdvFrame::RdvClose { slot, reason } => r.close(ctx.id, slot, &reason),
+        RdvFrame::RdvWait {
+            slot,
+            wait_ms,
+            joined: known,
+        } => {
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(wait_ms.min(RDV_MAX_WAIT_MS));
+            loop {
+                let woke = r.changed.notified();
+                tokio::pin!(woke);
+                woke.as_mut().enable();
+                let f = r.take(ctx.id, slot);
+                // Answer at once with messages, a close, or a join the client hasn't seen yet.
+                let news = match &f {
+                    Ok(RdvFrame::RdvData {
+                        items,
+                        closed,
+                        joined,
+                        ..
+                    }) => !items.is_empty() || closed.is_some() || (*joined && !known),
+                    _ => true,
+                };
+                if news || tokio::time::Instant::now() >= deadline {
+                    break f;
+                }
+                let _ = tokio::time::timeout_at(deadline, woke).await;
+            }
+        }
+        _ => return err("unexpected", "not a client frame"),
+    };
+    match out {
+        Ok(f) => serde_json::to_value(f).unwrap_or_default(),
+        Err(e) => err(e.0, e.1),
+    }
+}
+
 async fn serve_session(
     conn: &iroh::endpoint::Connection,
     idle: Duration,
-    mailbox: Option<&MailboxService>,
+    ctx: &SessionCtx<'_>,
 ) -> Result<()> {
+    let mailbox = ctx.mailbox;
     let (mut send, mut recv) = tokio::time::timeout(idle, conn.accept_bi())
         .await
         .context("no stream")??;
@@ -565,13 +670,14 @@ async fn serve_session(
         };
         let reply: serde_json::Value = match serde_json::from_value::<Frame>(v.clone()) {
             Ok(Frame::Hello { v: asked }) => {
-                let top = if mailbox.is_some() { VERSION } else { 1 };
+                let top = top_version(mailbox.is_some(), ctx.rendezvous.is_some()).min(VERSION);
                 version = asked.clamp(1, top);
                 serde_json::to_value(Frame::Welcome {
                     v: version,
                     features: features(
-                        version >= proto::MAILBOX_VERSION,
+                        mailbox.is_some() && version >= proto::MAILBOX_VERSION,
                         mailbox.is_some_and(|m| m.assist),
+                        ctx.rendezvous.is_some() && version >= RENDEZVOUS_VERSION,
                     ),
                     ping_secs: PING_SECS,
                     idle_secs: idle.as_secs(),
@@ -580,6 +686,21 @@ async fn serve_session(
             }
             Ok(Frame::Ping { n }) => serde_json::to_value(Frame::Pong { n })?,
             Ok(_) => err("unexpected", "not a client frame"),
+            Err(_)
+                if ctx.rendezvous.is_some()
+                    && version >= RENDEZVOUS_VERSION
+                    && v.get("t")
+                        .and_then(|t| t.as_str())
+                        .is_some_and(|t| t.starts_with("rdv_")) =>
+            {
+                match serde_json::from_value::<RdvFrame>(v.clone()) {
+                    Ok(f) => {
+                        rendezvous_frame(ctx.rendezvous.unwrap_or_else(|| unreachable!()), ctx, &sender, f)
+                            .await
+                    }
+                    Err(_) => err("invalid", "bad rendezvous frame"),
+                }
+            }
             Err(_) => match (
                 mailbox,
                 version >= proto::MAILBOX_VERSION,

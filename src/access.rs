@@ -9,7 +9,7 @@ use std::{
     str::FromStr,
     sync::{
         Arc, Mutex, RwLock,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -107,6 +107,8 @@ pub struct ConnectionCaps {
 struct Live {
     per_endpoint: HashMap<EndpointId, usize>,
     total: usize,
+    /// The client address each connected endpoint last came from (only with a trusted front).
+    ips: HashMap<EndpointId, std::net::IpAddr>,
 }
 
 /// Counters exposed on `/healthz`. No endpoint IDs are ever exposed.
@@ -133,6 +135,8 @@ pub struct RelayAccess {
     allowed: AtomicU64,
     denied: AtomicU64,
     over_capacity: AtomicU64,
+    /// Trust `X-Forwarded-For` (set by our own front or a proxy the operator runs).
+    trust_forwarded: AtomicBool,
 }
 
 impl RelayAccess {
@@ -146,6 +150,42 @@ impl RelayAccess {
             allowed: AtomicU64::new(0),
             denied: AtomicU64::new(0),
             over_capacity: AtomicU64::new(0),
+            trust_forwarded: AtomicBool::new(false),
+        }
+    }
+
+    /// Takes the client address from `X-Forwarded-For` (first entry). Only for a relay whose
+    /// HTTP listener is reached through a front that replaces that header.
+    pub fn set_trust_forwarded(&self, on: bool) {
+        self.trust_forwarded.store(on, Ordering::Relaxed);
+    }
+
+    /// The address a connected endpoint came from, when known (for per-client limits).
+    pub fn client_ip(&self, id: &EndpointId) -> Option<std::net::IpAddr> {
+        self.live
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .ips
+            .get(id)
+            .copied()
+    }
+
+    /// Notes where `id` connected from (`X-Forwarded-For`, when trusted).
+    pub fn note_forwarded(&self, id: EndpointId, headers: &hyper::HeaderMap) {
+        if !self.trust_forwarded.load(Ordering::Relaxed) {
+            return;
+        }
+        let ip = headers
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(',').next())
+            .and_then(|v| v.trim().parse::<std::net::IpAddr>().ok());
+        if let Some(ip) = ip {
+            self.live
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .ips
+                .insert(id, ip.to_canonical());
         }
     }
 
@@ -205,6 +245,7 @@ impl RelayAccess {
             *n -= 1;
             if *n == 0 {
                 live.per_endpoint.remove(&id);
+                live.ips.remove(&id);
             }
             live.total = live.total.saturating_sub(1);
         }
@@ -226,7 +267,11 @@ impl RelayAccess {
 
 impl AccessControl for RelayAccess {
     async fn on_connect(&self, request: &ClientRequest) -> Access {
-        self.admit(request.endpoint_id())
+        let a = self.admit(request.endpoint_id());
+        if matches!(a, Access::Allow) {
+            self.note_forwarded(request.endpoint_id(), request.headers());
+        }
+        a
     }
 
     fn on_disconnect(&self, endpoint_id: EndpointId, _connection_id: ConnectionId) {
@@ -320,5 +365,25 @@ mod tests {
         assert!(matches!(acc.admit(a), Access::Deny { .. }));
         list.replace([a].into());
         assert_eq!(acc.admit(a), Access::Allow);
+    }
+
+    #[test]
+    fn client_address_only_from_a_trusted_front() {
+        let acc = RelayAccess::new(
+            AccessMode::Open,
+            Arc::new(EndpointList::default()),
+            ConnectionCaps::default(),
+        );
+        let a = id();
+        let mut h = hyper::HeaderMap::new();
+        h.insert("x-forwarded-for", "203.0.113.9, 10.0.0.1".parse().unwrap());
+        assert!(matches!(acc.admit(a), Access::Allow));
+        acc.note_forwarded(a, &h);
+        assert_eq!(acc.client_ip(&a), None, "untrusted header ignored");
+        acc.set_trust_forwarded(true);
+        acc.note_forwarded(a, &h);
+        assert_eq!(acc.client_ip(&a), Some("203.0.113.9".parse().unwrap()));
+        acc.release(a);
+        assert_eq!(acc.client_ip(&a), None, "forgotten when the endpoint leaves");
     }
 }
