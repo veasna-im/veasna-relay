@@ -7,6 +7,16 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- **Rendezvous slots** (`[endpoint.rendezvous]`, protocol version 3, feature `rendezvous`,
+  documented in `PROTOCOL.md`; ImCloud Issue #391): short-lived meeting points for pairing codes.
+  `rdv_open` hands out a slot number from the configured range, `rdv_join` takes only the first
+  join (a second one burns the slot), then `rdv_send` / `rdv_wait` pass opaque messages (a PAKE
+  exchange) between the two sides and `rdv_close` ends it. Slots last 180 s, live in memory
+  only, and are limited per client IP and endpoint plus a global join rate. Older clients and the
+  iroh relay protocol are unaffected.
+- **Client addresses for limits**: the built-in front replaces `X-Forwarded-For` / `X-Real-IP` on
+  relay connections, and the relay notes each connected endpoint's address from it (`[access]
+  trust_forwarded_for` for a proxy of your own).
 - **Post-quantum mailbox registration** (ImCloud Issue #230): `register` may carry the device's
   ML-DSA-65 key and signature (`pq_key`, `pq_sig`, documented in `PROTOCOL.md`); the relay pins
   the key per device on first use and then refuses that device's registrations without it.

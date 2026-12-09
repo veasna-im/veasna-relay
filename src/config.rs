@@ -247,6 +247,84 @@ pub struct EndpointSection {
     /// `[endpoint.mailbox]`: the secured mailbox (protocol version 2, see `PROTOCOL.md`).
     #[serde(default)]
     pub mailbox: MailboxSection,
+    /// `[endpoint.rendezvous]`: short-lived meeting slots for pairing codes (protocol version 3).
+    #[serde(default)]
+    pub rendezvous: RendezvousSection,
+}
+
+/// `[endpoint.rendezvous]` — slots where two apps sharing a short code meet (see `PROTOCOL.md`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RendezvousSection {
+    /// Offer rendezvous slots (default `false`).
+    #[serde(default)]
+    pub enabled: bool,
+    /// The slot numbers this relay hands out, `"first-last"` within 0–999 (default `"0-999"`).
+    /// Give each relay its own range; the signed relay list names it (`rdv_slots`).
+    #[serde(default = "default_rdv_slots")]
+    pub slots: String,
+    /// How long a slot lasts, in seconds (30–600, default 180).
+    #[serde(default = "default_rdv_ttl")]
+    pub ttl_secs: u64,
+    /// The window for the per-client limits, in seconds (default 600).
+    #[serde(default = "default_rdv_window")]
+    pub limit_window_secs: u64,
+    /// Slots one client (IP or endpoint) may open per window (default 5).
+    #[serde(default = "default_rdv_opens")]
+    pub opens_per_client: u32,
+    /// Joins one client (IP or endpoint) may try per window (default 10).
+    #[serde(default = "default_rdv_joins")]
+    pub joins_per_client: u32,
+    /// Joins per minute from everyone together (default 120).
+    #[serde(default = "default_rdv_joins_all")]
+    pub joins_per_minute: u32,
+}
+
+impl Default for RendezvousSection {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            slots: default_rdv_slots(),
+            ttl_secs: default_rdv_ttl(),
+            limit_window_secs: default_rdv_window(),
+            opens_per_client: default_rdv_opens(),
+            joins_per_client: default_rdv_joins(),
+            joins_per_minute: default_rdv_joins_all(),
+        }
+    }
+}
+
+impl RendezvousSection {
+    /// The slot range as (first, last), or `None` when `slots` isn't `"a-b"` with a <= b <= 999.
+    pub fn slot_range(&self) -> Option<(u32, u32)> {
+        let (a, b) = self.slots.trim().split_once('-')?;
+        let (a, b) = (a.trim().parse::<u32>().ok()?, b.trim().parse::<u32>().ok()?);
+        (a <= b && b <= 999).then_some((a, b))
+    }
+}
+
+fn default_rdv_slots() -> String {
+    "0-999".into()
+}
+
+fn default_rdv_ttl() -> u64 {
+    180
+}
+
+fn default_rdv_window() -> u64 {
+    600
+}
+
+fn default_rdv_opens() -> u32 {
+    5
+}
+
+fn default_rdv_joins() -> u32 {
+    10
+}
+
+fn default_rdv_joins_all() -> u32 {
+    120
 }
 
 /// `[endpoint.mailbox]` — offline mail for people whose devices are away. Secured: only their
@@ -325,6 +403,7 @@ impl Default for EndpointSection {
             max_sessions: default_max_sessions(),
             idle_timeout_secs: default_idle_secs(),
             mailbox: MailboxSection::default(),
+            rendezvous: RendezvousSection::default(),
         }
     }
 }
@@ -374,6 +453,12 @@ pub struct AccessSection {
     /// Maximum concurrent relay connections per endpoint ID (0 = unlimited).
     #[serde(default = "default_max_per_endpoint")]
     pub max_connections_per_endpoint: usize,
+    /// Trust `X-Forwarded-For` for the client address (per-client limits such as rendezvous).
+    /// Set it only when the relay's HTTP listener is reached through a proxy that replaces that
+    /// header (nginx `proxy_set_header X-Forwarded-For $remote_addr;`). The built-in front
+    /// (`[files] enabled`) always replaces it and turns this on by itself.
+    #[serde(default)]
+    pub trust_forwarded_for: bool,
 }
 
 impl Default for AccessSection {
@@ -390,6 +475,7 @@ impl Default for AccessSection {
             reload_interval_secs: default_reload_secs(),
             max_connections: default_max_connections(),
             max_connections_per_endpoint: default_max_per_endpoint(),
+            trust_forwarded_for: false,
         }
     }
 }
@@ -537,6 +623,12 @@ impl Config {
         }
         if let Some(pk) = &self.access.list_url_pubkey {
             crate::reload::parse_verifying_key(pk).context("invalid access.list_url_pubkey")?;
+        }
+        if self.endpoint.enabled
+            && self.endpoint.rendezvous.enabled
+            && self.endpoint.rendezvous.slot_range().is_none()
+        {
+            bail!("endpoint.rendezvous.slots must be \"first-last\" within 0-999, e.g. \"0-449\"");
         }
         if self.endpoint.enabled {
             if self.tls.is_some() && !self.files.enabled {

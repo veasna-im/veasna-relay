@@ -157,6 +157,7 @@ pub async fn start(cfg: &Config) -> Result<RunningRelay> {
             max_per_endpoint: cfg.access.max_connections_per_endpoint,
         },
     ));
+    access.set_trust_forwarded(cfg.access.trust_forwarded_for || cfg.files.enabled);
 
     let mut file_store = None;
     let (server, front, file_reloader) = if cfg.files.enabled {

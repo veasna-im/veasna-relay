@@ -11,6 +11,7 @@ pub mod files;
 pub mod front;
 pub mod health;
 pub mod reload;
+pub mod rendezvous;
 pub mod server;
 
 pub use access::{AccessMode, RelayAccess};

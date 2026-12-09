@@ -360,6 +360,13 @@ where
             } else if let (Some(pkarr), true) = (&routes.pkarr, is_pkarr_path(path)) {
                 Ok::<_, Infallible>(proxy_pkarr(pkarr, peer, req).await)
             } else {
+                // The relay counts clients by address (rendezvous limits): tell it the real one,
+                // replacing whatever the client sent.
+                let mut req = req;
+                if let Ok(ip) = header::HeaderValue::from_str(&peer.ip().to_canonical().to_string()) {
+                    req.headers_mut().insert("x-forwarded-for", ip.clone());
+                    req.headers_mut().insert("x-real-ip", ip);
+                }
                 Ok::<_, Infallible>(proxy_request(routes.upstream, req).await)
             }
         }
