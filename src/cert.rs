@@ -109,7 +109,7 @@ pub fn validate_cert_der(
         bail!("certificate extended key usage does not allow TLS server authentication");
     }
 
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(crate::cert::tls_provider());
 
     if require_tls13 {
         let certified = rustls::sign::CertifiedKey::from_der(certs.to_vec(), key.clone_key(), &provider)
@@ -192,6 +192,16 @@ fn dns_matches(pattern: &str, host: &str) -> bool {
         }
     }
     false
+}
+
+/// The rustls crypto provider for the relay's own TLS (ACME, the HTTPS front, the relay server).
+///
+/// rustls 0.23.48 marks *ring*'s provider deprecated because it has no post-quantum key
+/// exchange. The relay keeps using it for now (same behaviour as before); moving to a
+/// post-quantum provider is a separate change.
+#[allow(deprecated)]
+pub fn tls_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
 }
 
 #[cfg(test)]

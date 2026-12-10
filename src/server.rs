@@ -134,7 +134,7 @@ async fn shutdown_signal() {
 
 /// Installs `ring` as rustls' process-wide crypto provider (idempotent).
 pub fn install_crypto_provider() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::cert::tls_provider().install_default();
 }
 
 /// Starts the relay described by `cfg`.
@@ -363,11 +363,10 @@ async fn build_server_config(cfg: &Config, access: Arc<RelayAccess>) -> Result<S
 }
 
 async fn load_quic_tls_config(cert_path: PathBuf, key_path: PathBuf) -> Result<rustls::ServerConfig> {
-    let builder =
-        rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .context("TLS 1.3 protocol version")?
-            .with_no_client_auth();
+    let builder = rustls::ServerConfig::builder_with_provider(Arc::new(crate::cert::tls_provider()))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .context("TLS 1.3 protocol version")?
+        .with_no_client_auth();
     let resolver = reloading_resolver(
         builder.crypto_provider(),
         cert_path,
@@ -380,11 +379,10 @@ async fn load_quic_tls_config(cert_path: PathBuf, key_path: PathBuf) -> Result<r
 }
 
 async fn load_cert_config(tls: &TlsSection) -> Result<CertConfig> {
-    let builder =
-        rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions()
-            .context("TLS protocol versions")?
-            .with_no_client_auth();
+    let builder = rustls::ServerConfig::builder_with_provider(Arc::new(crate::cert::tls_provider()))
+        .with_safe_default_protocol_versions()
+        .context("TLS protocol versions")?
+        .with_no_client_auth();
     Ok(match tls.cert_mode {
         CertMode::Manual => {
             let (cert_path, key_path): (PathBuf, PathBuf) = (tls.cert_path(), tls.key_path());

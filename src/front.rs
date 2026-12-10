@@ -84,11 +84,10 @@ enum FrontTlsAcceptor {
 
 /// Builds the front router's TLS state (and optional ACME background task).
 pub async fn build_front_tls(tls: &TlsSection) -> Result<(FrontTls, Option<JoinHandle<()>>)> {
-    let builder =
-        rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions()
-            .context("TLS protocol versions")?
-            .with_no_client_auth();
+    let builder = rustls::ServerConfig::builder_with_provider(Arc::new(crate::cert::tls_provider()))
+        .with_safe_default_protocol_versions()
+        .context("TLS protocol versions")?
+        .with_no_client_auth();
 
     match tls.cert_mode {
         CertMode::Manual => {
