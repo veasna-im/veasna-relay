@@ -7,6 +7,13 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- **Intro messages with a limit per sender** (feature `intro`): a contact request may carry one
+  intro message. The sender's home relay hands out **intro tickets**, at most 3 open per person
+  (people with an intro waiting), each for one recipient and good for 7 days; a recipient's
+  signed release frees a slot early. The recipient's relay keeps one waiting intro per sender per
+  mailbox (`intro_pending`). New frames `intro_ticket`, `intro_open`, `intro_release`,
+  `intro_done`, `put.intros`; `[endpoint.mailbox] intro_issuers`. Older clients and relays are
+  unaffected: a relay without the feature takes an intro as a plain request.
 - **Late copies of collected mail are duplicates**: `put` answers `duplicate` for an envelope
   its owner already fetched in the last 7 days (its `fetched` stamp is still kept), not only for
   mail held now. A copy that arrives after the owner has the mail, such as a Mini LAN Agent

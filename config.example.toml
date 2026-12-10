@@ -58,6 +58,7 @@ http_bind = "[::]:80"
 # max_mailboxes = 20000
 # max_total_mib = 512
 # mail_ttl_days = 7
+# intro_issuers = []     # other relays (endpoint ids) whose intro tickets count here; ImCloud: n0, n1
 
 # Rendezvous slots (protocol version 3): two apps sharing a short pairing code meet here.
 # Give each relay its own range of slot numbers (0-999) and list it in the signed relay list.

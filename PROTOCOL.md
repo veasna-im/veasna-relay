@@ -109,7 +109,7 @@ Formats are those of ImCloud (its SPEC §6.23.2, §6.23.8.5, §6.23.17). Hex is 
 | client → relay | `{"t":"register","cert":"…","sig":"…","passes":["…"],"visitor":false,"pq_key":"…","pq_sig":"…"}` | Register the caller's own mailbox. `pq_key`, `pq_sig` (optional): see above. `passes` (optional): the public halves of the passes it accepts; absent keeps the earlier list. A new mailbox is secured from the start. `visitor`: a visitor on a local assist relay |
 | relay → client | `{"t":"registered","mailbox":"…","root":"…","expires_after_ms":…,"secured":true,"passes":12}` | The tag, and how long the registration lasts without use (30 days; 1 hour for visitors) |
 | client → relay | `{"t":"put","envelopes":[{…}],"passes":[{"id":"…","pass_pub_hex":"…","sig_hex":"…"}]}` | Leave mail (at most 64 envelopes). Each envelope is a JSON object with at least `id` and `mailbox_tag` (64 hex each); `expires_at_ms`, when set, shortens how long it is kept. Anything else is opaque to the relay |
-| relay → client | `{"t":"put_result","items":[{"id":"…","ok":true,"stamp":{…}}]}` | Per envelope: taken (with the `held` stamp) or refused with a `reason`: `full`, `not_registered`, `no_pass`, `rate_limited`, `invalid`, `duplicate` (held now, or fetched by its owner within the last 7 days while the relay signs stamps) |
+| relay → client | `{"t":"put_result","items":[{"id":"…","ok":true,"stamp":{…}}]}` | Per envelope: taken (with the `held` stamp) or refused with a `reason`: `full`, `not_registered`, `no_pass`, `rate_limited`, `invalid`, `intro_pending`, `duplicate` (held now, or fetched by its owner within the last 7 days while the relay signs stamps) |
 | client → relay | `{"t":"fetch","mailbox":"…","since_seq":0,"ack":["id",…]}` | Mail after `since_seq` of a mailbox **this session registered**, after deleting the acknowledged ids |
 | client → relay | `{"t":"wait","mailbox":"…","since_seq":0,"wait_ms":25000}` | Like `fetch`, but waits up to 25 s for mail when there is none; answered as soon as mail arrives |
 | relay → client | `{"t":"mail","mailbox":"…","items":[{"seq":…,"envelope":{…},"stamps":[…]}],"next_seq":…}` | Oldest first, at most 200; each fetched envelope gets a `fetched` stamp |
@@ -128,6 +128,50 @@ Rules and limits (defaults):
   visitor's and lasts one hour after its last use.
 - A client that isn't registered can still `put` and ask for `stamps`; only the owner's session
   can `fetch` and `wait`.
+
+### Intros (`intro`)
+
+Offered with the mailbox (features include `"intro"`). A **contact request** may carry one short
+**intro message** (≤ 2,000 characters; the relay never sees the text), shown to the recipient as a
+chat with Accept / Decline / Block. **One identity may have intros waiting with at most 3 people at
+a time.** A contact request without an intro message is exempt and falls under the request inbox
+as before.
+
+The **sender's home relay** keeps the rule, since it sees all of that person's intros: before
+sending one, the sender's app asks it for a **ticket**. A ticket names neither side:
+
+- **Intro hash:** `h = SHA-256("imcloud-intro-v1\0" ‖ nonce (32 random bytes) ‖ recipient root_pub (32))`.
+  The nonce travels inside the sealed contact request, so only the recipient (and the relay that
+  holds the recipient's mailbox) can check that a ticket is for them; a ticket is good for one
+  recipient only.
+- **Ticket:** `{issuer, h, issued_ms, expires_ms, sig}`, `sig = Ed25519(issuer key,
+  "imcloud-intro-ticket-v1\0" ‖ issuer (32) ‖ h (32) ‖ issued_ms (8 BE) ‖ expires_ms (8 BE))`, the
+  issuer being the relay's endpoint id. It lasts 7 days.
+- **Release:** on accepting, the recipient's app gives the sender `{h, nonce, cert, sig}`: its device
+  certificate and `sig = Ed25519(device signing key, "imcloud-intro-release-v1\0" ‖ h)`. The relay
+  checks the certificate, that `h` names its root, and the signature, then frees the slot. A
+  decline frees the slot only when the ticket expires, so a sender can't tell a decline from no
+  answer.
+
+| Direction | Frame | Meaning |
+|---|---|---|
+| client → relay | `{"t":"intro_ticket","mailbox":"…","h":"…"}` | A ticket for one intro of the owner of `mailbox` (registered in this session). The same `h` again gives the same ticket |
+| relay → client | `{"t":"intro_ticket_ok","ticket":{…},"open":[{"h":"…","issued_ms":…,"expires_ms":…}]}` | The ticket and the tickets now open. Refused with `{"t":"error","code":"intro_limit"}` while 3 are open |
+| client → relay | `{"t":"intro_open","mailbox":"…"}` | The open tickets |
+| client → relay | `{"t":"intro_release","mailbox":"…","releases":[{…}]}` | Free tickets with recipients' releases (at most 16) |
+| relay → client | `{"t":"intro_open_list","open":[…]}` | The open tickets |
+| client → relay | `"intros":[{"id":"…","ticket":{…},"nonce":"…","pass":{"id":"…","pass_pub_hex":"…","sig_hex":"…"}}]` in `put` | The intro of an envelope: `pass` is the sender's own contact pass for this recipient (`derive_pass_seed(sender root seed, recipient root_pub)`) over the envelope id |
+| client → relay | `{"t":"intro_done","mailbox":"…","keys":["…"]}` | The owner answered intros from these pass keys, so each may send a new one |
+| relay → client | `{"t":"intro_done_ok","cleared":1}` | How many were cleared |
+
+The recipient's relay counts an intro only with a valid ticket from itself or a relay in its
+`[endpoint.mailbox] intro_issuers` (ImCloud: the relays of its signed relay list) for this
+mailbox's owner. It then keeps **one waiting intro per sender** in each mailbox (by the pass key;
+`intro_pending` refuses another) until the owner's `intro_done` or 7 days, and takes each ticket
+once (`duplicate`). Anything else, including an intro on a relay without this feature, is an
+ordinary request under the request-inbox limits (which still apply to intros too: 60 a day per
+mailbox). Apps show an intro's text only with a valid ticket, and keep one waiting intro per
+sender themselves.
 
 ## Version 3: rendezvous slots (`rendezvous`)
 
