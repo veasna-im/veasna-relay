@@ -280,7 +280,14 @@ pub enum RepFrame {
     RepThumbOk {
         data: String,
     },
-    /// Name certificates a Verified member may witness.
+    /// A person's badge certificates (hex, oldest first; the last decides their badges).
+    RepBadges {
+        root: String,
+    },
+    RepBadgesOk {
+        certs: Vec<String>,
+    },
+    /// Retired (always empty): owner and Verified witnesses are collected peer-to-peer.
     RepWitnessQueue {
         #[serde(default, skip_serializing_if = "String::is_empty")]
         root: String,

@@ -481,6 +481,12 @@ impl RepService {
                 }),
                 None => err("not_found", "no such thumbnail"),
             },
+            RepFrame::RepBadges { root } => match mhex::decode_array::<32>(root.trim()) {
+                Some(r) => ok(RepFrame::RepBadgesOk {
+                    certs: self.lock().honours_of(&mhex::encode(&r)),
+                }),
+                None => err("invalid", "root must be 64 hex"),
+            },
             RepFrame::RepWitnessQueue { root } => match need_root(&root) {
                 Ok((r, _)) => match self.lock().witness_queue(&r, now) {
                     Ok(certs) => ok(RepFrame::RepWitnessQueueOk { certs }),

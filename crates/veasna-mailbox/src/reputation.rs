@@ -258,7 +258,10 @@ pub fn sha256(b: &[u8]) -> [u8; 32] {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Honour {
     pub subject: [u8; 32],
+    /// Known badge bits; 0 takes every badge back (§2.6: the newest certificate decides).
     pub badges: u32,
+    pub serial: u64,
+    pub issued_ms: i64,
     pub issuer: [u8; 32],
 }
 
@@ -269,12 +272,14 @@ pub fn parse_honour(b: &[u8]) -> Option<Honour> {
     let mut r = Reader::new(b, MAGIC_HONOUR)?;
     let subject = r.key()?;
     let badges = r.u32()?;
-    r.u64()?;
-    r.time()?;
+    let serial = r.u64()?;
+    let issued_ms = r.time()?;
     let issuer = r.key()?;
-    (badges & KNOWN_BADGES != 0 && r.signed_by(&issuer)).then_some(Honour {
+    r.signed_by(&issuer).then_some(Honour {
         subject,
         badges: badges & KNOWN_BADGES,
+        serial,
+        issued_ms,
         issuer,
     })
 }
