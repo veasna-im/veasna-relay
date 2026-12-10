@@ -37,6 +37,7 @@ use crate::{
     access::RelayAccess,
     config::EndpointSection,
     rendezvous::{MAX_WAIT_MS as RDV_MAX_WAIT_MS, RENDEZVOUS_VERSION, RdvFrame, Rendezvous},
+    reputation::{RepService, RepSession},
 };
 
 /// ALPN of the ImCloud relay protocol, version 1.
@@ -190,6 +191,9 @@ pub struct EndpointHandle {
     pub mailbox: Option<Arc<MailboxService>>,
     /// Rendezvous slots, when `[endpoint.rendezvous] enabled`.
     pub rendezvous: Option<Arc<Rendezvous>>,
+    /// The reputation ledger, when `[endpoint.reputation] enabled`.
+    pub reputation: Option<Arc<RepService>>,
+    rep_tasks: Vec<JoinHandle<()>>,
     task: JoinHandle<()>,
     saver: Option<JoinHandle<()>>,
 }
@@ -202,11 +206,15 @@ impl EndpointHandle {
 
     /// The features this endpoint offers.
     pub fn features(&self) -> Vec<String> {
-        features(
+        let mut f = features(
             self.mailbox.is_some(),
             self.mailbox.as_ref().is_some_and(|m| m.assist),
             self.rendezvous.is_some(),
-        )
+        );
+        if self.reputation.is_some() {
+            f.push("reputation".into());
+        }
+        f
     }
 
     pub async fn shutdown(self) {
@@ -214,8 +222,14 @@ impl EndpointHandle {
         if let Some(s) = self.saver {
             s.abort();
         }
+        for t in self.rep_tasks {
+            t.abort();
+        }
         if let Some(m) = &self.mailbox {
             m.save();
+        }
+        if let Some(r) = &self.reputation {
+            r.shutdown();
         }
         self.endpoint.close().await;
     }
@@ -290,6 +304,12 @@ pub async fn spawn(
         .rendezvous
         .enabled
         .then(|| Arc::new(Rendezvous::new(&cfg.rendezvous)));
+    let reputation = (mailbox.is_some() && cfg.reputation.enabled)
+        .then(|| Arc::new(RepService::open(&cfg.reputation, &key)));
+    let rep_tasks = reputation
+        .as_ref()
+        .map(|r| r.spawn(key.clone()))
+        .unwrap_or_default();
     let map = RelayMap::empty();
     map.insert(
         local_relay.clone(),
@@ -308,6 +328,7 @@ pub async fn spawn(
     let sessions = Arc::new(Semaphore::new(cfg.max_sessions.max(1)));
     let mb = mailbox.clone();
     let rdv = rendezvous.clone();
+    let rp = reputation.clone();
     let next_session = Arc::new(std::sync::atomic::AtomicU64::new(1));
     let task = tokio::spawn(async move {
         while let Some(incoming) = ep.accept().await {
@@ -315,6 +336,7 @@ pub async fn spawn(
             let sessions = sessions.clone();
             let mb = mb.clone();
             let rdv = rdv.clone();
+            let rp = rp.clone();
             let id = next_session.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             tokio::spawn(async move {
                 let Ok(conn) = incoming.await else { return };
@@ -331,6 +353,7 @@ pub async fn spawn(
                     id,
                     mailbox: mb.as_deref(),
                     rendezvous: rdv.as_deref(),
+                    reputation: rp.as_deref(),
                     client_ip: access.client_ip(&peer),
                 };
                 if let Err(e) = serve_session(&conn, idle, &ctx).await {
@@ -356,6 +379,7 @@ pub async fn spawn(
         endpoint_id = %hex(endpoint.id().as_bytes()),
         mailbox = mailbox.is_some(),
         rendezvous = rendezvous.is_some(),
+        reputation = reputation.is_some(),
         "ImCloud relay endpoint on (imcloud/relay/1)"
     );
     Ok(EndpointHandle {
@@ -363,6 +387,8 @@ pub async fn spawn(
         public_url: cfg.public_url.clone().unwrap_or_default(),
         mailbox,
         rendezvous,
+        reputation,
+        rep_tasks,
         task,
         saver,
     })
@@ -409,6 +435,11 @@ impl MailboxService {
             assist: cfg.assist,
             state_file: cfg.state_file.clone(),
         }
+    }
+
+    /// Sets a registered owner's reputation level (their mailbox's limits follow it).
+    fn set_level(&self, tag: &str, level: u8) {
+        self.lock().levels.insert(tag.trim().to_lowercase(), level);
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Mailboxes> {
@@ -498,6 +529,7 @@ impl MailboxService {
         passes: Vec<veasna_mailbox::MailPass>,
         intros: Vec<veasna_mailbox::MailIntro>,
         sender: &str,
+        sender_level: Option<u8>,
     ) -> Vec<PutItem> {
         let now = now_ms();
         let passes: std::collections::HashMap<String, veasna_mailbox::MailPass> = passes
@@ -521,11 +553,12 @@ impl MailboxService {
                     .unwrap_or("")
                     .trim()
                     .to_lowercase();
-                let item = match s.put_intro(
+                let item = match s.put_from(
                     e,
                     passes.get(&id),
                     intros.get(&id),
                     sender,
+                    sender_level,
                     Some(&self.signer),
                     now,
                 ) {
@@ -640,6 +673,7 @@ struct SessionCtx<'a> {
     id: u64,
     mailbox: Option<&'a MailboxService>,
     rendezvous: Option<&'a Rendezvous>,
+    reputation: Option<&'a RepService>,
     /// Where the client connected from, when the relay knows (trusted front).
     client_ip: Option<std::net::IpAddr>,
 }
@@ -709,9 +743,22 @@ async fn serve_session(
     let challenge: [u8; 32] = SecretKey::generate().to_bytes();
     let mut version = 1u32;
     let mut own: HashSet<String> = HashSet::new();
+    let mut rs = RepSession {
+        peer: sender.clone(),
+        ip: ctx.client_ip,
+        challenge,
+        ..Default::default()
+    };
+    // Reputation level of the identities registered in this session (sets the relay file size).
+    let mut level: Option<u8> = None;
     loop {
         let max = if version >= proto::MAILBOX_VERSION {
-            proto::MAX_FRAME_V2
+            match level.and_then(veasna_mailbox::reputation::Level::from_u8) {
+                Some(l) if l > veasna_mailbox::reputation::Level::New => {
+                    proto::MAX_FRAME_V2.max(veasna_mailbox::envelope_bytes_for(l) + 64 * 1024)
+                }
+                _ => proto::MAX_FRAME_V2,
+            }
         } else {
             MAX_FRAME
         };
@@ -726,13 +773,17 @@ async fn serve_session(
             Ok(Frame::Hello { v: asked }) => {
                 let top = top_version(mailbox.is_some(), ctx.rendezvous.is_some()).min(VERSION);
                 version = asked.clamp(1, top);
+                let mut f = features(
+                    mailbox.is_some() && version >= proto::MAILBOX_VERSION,
+                    mailbox.is_some_and(|m| m.assist),
+                    ctx.rendezvous.is_some() && version >= RENDEZVOUS_VERSION,
+                );
+                if ctx.reputation.is_some() && version >= proto::MAILBOX_VERSION {
+                    f.push("reputation".into());
+                }
                 serde_json::to_value(Frame::Welcome {
                     v: version,
-                    features: features(
-                        mailbox.is_some() && version >= proto::MAILBOX_VERSION,
-                        mailbox.is_some_and(|m| m.assist),
-                        ctx.rendezvous.is_some() && version >= RENDEZVOUS_VERSION,
-                    ),
+                    features: f,
                     ping_secs: PING_SECS,
                     idle_secs: idle.as_secs(),
                     challenge: (version >= proto::MAILBOX_VERSION).then(|| hex(&challenge)),
@@ -740,6 +791,16 @@ async fn serve_session(
             }
             Ok(Frame::Ping { n }) => serde_json::to_value(Frame::Pong { n })?,
             Ok(_) => err("unexpected", "not a client frame"),
+            Err(_)
+                if ctx.reputation.is_some()
+                    && version >= proto::MAILBOX_VERSION
+                    && RepService::parse(&v).is_some() =>
+            {
+                let f = RepService::parse(&v).unwrap_or_else(|| unreachable!());
+                ctx.reputation
+                    .unwrap_or_else(|| unreachable!())
+                    .handle(f, &mut rs)
+            }
             Err(_)
                 if ctx.rendezvous.is_some()
                     && version >= RENDEZVOUS_VERSION
@@ -778,8 +839,22 @@ async fn serve_session(
                         &challenge,
                     ) {
                         Ok(r) => {
-                            if let MailboxFrame::Registered { mailbox, .. } = &r {
+                            if let MailboxFrame::Registered { mailbox, root, .. } = &r {
                                 own.insert(mailbox.clone());
+                                if let (Some(rp), Some(root)) =
+                                    (ctx.reputation, mhex::decode_array::<32>(root))
+                                {
+                                    let l = rp.on_register(&root);
+                                    mb.set_level(mailbox, l);
+                                    level = Some(level.map_or(l, |x| x.max(l)));
+                                    let device = mhex::decode(&cert)
+                                        .and_then(|raw| veasna_mailbox::verify_device_cert(&raw, now_ms()))
+                                        .map(|c| c.device_sign_pub);
+                                    if let Some(d) = device {
+                                        rs.own.retain(|(r, _)| *r != root);
+                                        rs.own.push((root, d));
+                                    }
+                                }
                             }
                             serde_json::to_value(r)?
                         }
@@ -790,7 +865,7 @@ async fn serve_session(
                         passes,
                         intros,
                     } => serde_json::to_value(MailboxFrame::PutResult {
-                        items: mb.put(envelopes, passes, intros, &sender),
+                        items: mb.put(envelopes, passes, intros, &sender, level),
                     })?,
                     f @ (MailboxFrame::IntroTicket { .. }
                     | MailboxFrame::IntroOpen { .. }

@@ -173,6 +173,75 @@ ordinary request under the request-inbox limits (which still apply to intros too
 mailbox). Apps show an intro's text only with a valid ticket, and keep one waiting intro per
 sender themselves.
 
+### Reputation (`reputation`)
+
+Offered with the mailbox when `[endpoint.reputation] enabled = true` (features include
+`"reputation"`). Only relays in the signed relay list turn it on. The records, the score formula,
+the levels and the `@@username` rules are in veasna-core PROTOCOL.md §2.7 (ImCloud Issue #444);
+this section covers only the frames.
+
+A member proves who they are by registering their mailbox in the session (`register`). Frames
+that act for a person take an optional `root` (one of the identities registered in this session;
+the first by default). Records travel as hex.
+
+| Direction | Frame | Meaning |
+|---|---|---|
+| client → relay | `{"t":"rep_pow","nonce":"…"}` | Proof of work for this session: `SHA-256("veasna-rep-pow-v1" ‖ welcome challenge ‖ nonce)` starts with `pow_bits` zero bits (default 16; nonce ≤ 32 bytes). Needed before writing unless an identity registered here is Trusted or higher |
+| client → relay | `{"t":"rep_stamp","root":"…"}` | A person's score stamp (anyone may ask). Asking for your own keeps your `@@username` active |
+| relay → client | `{"t":"rep_stamp_ok","stamp":"…"}` | `veasna-score-v1`, signed by this relay's endpoint key, valid 30 days, re-signed after 7 or on any change |
+| client → relay | `{"t":"rep_standing"}` | What the holder may see: score, level, badges, endorsements received with weights, grants, endorsements left, `may_pick` (`first`, `change`, `repick` or empty), name cert and witnesses |
+| client → relay | `{"t":"rep_endorse","e":"…","stamp":"…","badges":["…"]}` | An endorsement with its evidence: the endorser's own stamp (a normal user's, ≥ 100) and their badge certificates |
+| client → relay | `{"t":"rep_submit","recs":[{"rec":"…","extra":"…"}],"recalc":false}` | Other signed records: badges, owner grants, flags, revokes, moves and owner names, name witnesses, directory profiles (`extra` = the thumbnail). At most 64. `recalc: true`: the holder resubmits all their evidence (once a day, up to 500 records; dates may be old) |
+| relay → client | `{"t":"rep_results","results":["new","duplicate","quota",…]}` | One result per record |
+| client → relay | `{"t":"rep_name","name":"sok77","seq":1,"kind":1,"sig":"…"}` | Ask the registrar for a name. `sig` is the holder's signature over `veasna-name-req-v1 ‖ holder ‖ name ‖ seq ‖ kind`; `seq` is one more than the holder's last; `kind` 1 chosen, 3 re-pick |
+| relay → client | `{"t":"rep_name_ok","cert":"…"}` | The name certificate. Errors: `not_registrar`, `name_rules`, `name_taken`, `no_change` |
+| client → relay | `{"t":"rep_cert","root":"…"}` | A person's name certificate and witnesses (the certificate view) |
+| relay → client | `{"t":"rep_cert_ok","cert":"…","witnesses":["…"]}` | |
+| client → relay | `{"t":"rep_lookup","name":"@@sok77"}` / `{"t":"rep_search","q":"sok"}` | Directory: an exact name (every level), or a search (Trusted and above; names by prefix, display names that allow it by contains; ≥ 3 characters; a leading `@@` searches names only) |
+| relay → client | `{"t":"rep_dir","results":[{"root","name","level","display","thumb"}]}` | At most 20, by level then match |
+| client → relay | `{"t":"rep_thumb","sha":"…"}` | A public thumbnail by its SHA-256 → `{"t":"rep_thumb_ok","data":"…"}` |
+| client → relay | `{"t":"rep_witness_queue"}` | Name certificates a Verified member (or an issuer) may witness → `{"t":"rep_witness_queue_ok","certs":[…]}`; they send the `veasna-name-witness-v1` records back in `rep_submit` (≤ 50 a day) |
+| client → relay | `{"t":"rep_report","subject":"…","reason":"…"}` | Report a person to the owner's review queue (10 a day); `rep_ok` |
+| client → relay | `{"t":"rep_reports"}` | The review queue, for issuer keys only → `{"t":"rep_reports_ok","reports":[…]}` |
+| client → relay | `{"t":"rep_lease"}` | The registering device takes (or keeps) its identity's task lease for an hour → `{"t":"rep_lease_ok","device":"…","until":…,"mine":true}` |
+| relay → relay | `{"t":"rep_sync","since":0,"max":500}` | The ledger after `since` → `{"t":"rep_sync_ok","items":[…],"next":…,"last":…}`. Only from relays in `[endpoint.reputation] relays` |
+
+**What a relay keeps and checks.** Every record is checked again on every relay. An endorsement
+counts only:
+- from someone allowed to endorse: a badge holder, an issuer key, or a normal user with a score of
+  at least 100 (by this relay's ledger or their attached stamp from a listed relay)
+- within their 30-day quota
+- for a person known to the relays for 7 days
+- dated within the last day (a recalculation may be older)
+
+Flags, quotas, ages and the clock are the relays' own. Grants, flags, revokes, moves and owner
+names need an issuer key (`issuers`, default the owner's two keys).
+
+**Registrars.** The first two relays in `relays` issue names: the primary at once, the backup for
+automatic names after 60 s. Every listed relay witnesses the certificates it didn't issue.
+
+**Sync.** Each relay pulls the others listed in `peers` every `sync_secs` (60), passing each record
+on as it is. Endorsements carry their weight, and `seen` (first seen) and `report` entries come
+from relays only.
+
+**Limits by level.** Registering ties the session to a level, which sets:
+- the largest envelope a sender may `put`: the level's relay file size, about twice that as JSON
+- request-inbox messages a sender leaves per day across mailboxes: 20 / 50 / 100 / 150 / 200
+- people with an intro waiting: 3 / 10 / 20 / 30 / 50
+
+Senders that registered nothing keep the plain limits.
+
+**Flood protection, cheapest check first:**
+1. size caps before decoding
+2. per-client limits per minute (`writes_per_minute` 30, `reads_per_minute` 120,
+   `searches_per_minute` 30, by IP and by endpoint)
+3. a block for an hour after 20 invalid records
+4. proof of work for New identities
+5. `busy` for searches above `ops_per_second` (500)
+6. `duplicate` for records already held
+7. sync only between listed relays
+8. the per-person limits above
+
 ## Version 3: rendezvous slots (`rendezvous`)
 
 Offered with `[endpoint.rendezvous] enabled = true`. Two apps that share a short code meet here:

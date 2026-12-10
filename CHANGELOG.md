@@ -7,6 +7,19 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- **Reputation** (feature `reputation`, `[endpoint.reputation]`, veasna-core PROTOCOL.md §2.7,
+  ImCloud Issue #444): the relays of the signed list keep a ledger of endorsements, owner grants
+  and flags, `@@username` certificates and witnesses, directory profiles, reports and identity
+  moves.
+  - They sync it with each other and sign each person's **score stamp**.
+  - The first two listed relays are the name registrars (primary, backup); the others witness.
+  - Member directory search with optional public thumbnails (128×128 WebP).
+  - Limits follow the sender's level: relay file size, request-inbox messages per day and open
+    intros.
+  - Flood protection: per-client limits, blocks after invalid records, proof of work for new
+    identities, load shedding, and sync only between listed relays.
+  - New frames `rep_*`. The crate gains `reputation` (the record formats, checked against the
+    published vectors) and `ledger`.
 - **Intro messages with a limit per sender** (feature `intro`): a contact request may carry one
   intro message. The sender's home relay hands out **intro tickets**, at most 3 open per person
   (people with an intro waiting), each for one recipient and good for 7 days; a recipient's
