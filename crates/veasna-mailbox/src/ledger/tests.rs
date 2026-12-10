@@ -269,7 +269,8 @@ fn names_witnesses_and_the_directory() {
     assert_eq!(ask_name(&mut r1, &bob, "s0k77", 1, now), Err(Reject::NameTaken));
     assert_eq!(ask_name(&mut r1, &bob, "s0k_77", 1, now), Err(Reject::NameTaken));
 
-    // A Verified member witnesses from the queue; a normal user may not.
+    // A Verified member's witness (collected peer-to-peer, handed in by anyone) counts; a normal
+    // user's doesn't. The relay queue is retired: always empty.
     let v = person(9);
     r1.submit(
         &honour(&pk(&v), rep::BADGE_VERIFIED),
@@ -279,8 +280,7 @@ fn names_witnesses_and_the_directory() {
         None,
     )
     .unwrap();
-    let q = r1.witness_queue(&pk(&v), now).unwrap();
-    assert_eq!(q, vec![hx(&cert)]);
+    assert!(r1.witness_queue(&pk(&v), now).unwrap().is_empty());
     assert_eq!(r1.witness_queue(&pk(&bob), now), Err(Reject::NotAllowed));
     let h = rep::sha256(&cert);
     let mw = rep::make_witness(&v, &h, now);
@@ -441,4 +441,49 @@ fn moves_reports_leases_and_snapshots() {
     assert_eq!(back.score_of(&hx(&a2)), l.score_of(&hx(&a2)));
     assert_eq!(back.standing(&a2, now), l.standing(&a2, now));
     assert_eq!(back.last_seq(), l.last_seq());
+}
+
+fn honour_at(issuer: &[u8; 32], subject: &[u8; 32], badges: u32, serial: u64, at: i64) -> Vec<u8> {
+    let mut b = b"veasna-honour-v1".to_vec();
+    b.extend_from_slice(subject);
+    b.extend_from_slice(&badges.to_be_bytes());
+    b.extend_from_slice(&serial.to_be_bytes());
+    b.extend_from_slice(&(at as u64).to_be_bytes());
+    b.extend_from_slice(&pk(issuer));
+    sign(issuer, b)
+}
+
+/// The newest certificate from either issuer key decides; a no-badge one takes them all back;
+/// every certificate is kept, syncs to other relays, and an older one arriving late changes nothing.
+#[test]
+fn newest_badge_certificate_decides() {
+    const BACKUP: [u8; 32] = [0x56; 32];
+    let mut l = ledger();
+    l.issuers.insert(pk(&BACKUP));
+    let p = pk(&[0x70; 32]);
+    let ph = hx(&p);
+    let give = honour_at(&OWNER, &p, rep::BADGE_TESTER | rep::BADGE_VERIFIED, 1, T0);
+    let take = honour_at(&BACKUP, &p, rep::BADGE_TESTER, 2, T0 + 1000);
+    let none = honour_at(&OWNER, &p, 0, 3, T0 + 2000);
+    assert_eq!(l.submit(&give, None, Source::Member, T0, None), Ok(Applied::New));
+    assert_eq!(l.badges_of(&ph), rep::BADGE_TESTER | rep::BADGE_VERIFIED);
+    assert_eq!(l.submit(&take, None, Source::Member, T0, None), Ok(Applied::New));
+    assert_eq!(l.badges_of(&ph), rep::BADGE_TESTER);
+    assert_eq!(l.submit(&none, None, Source::Member, T0, None), Ok(Applied::New));
+    assert_eq!(l.badges_of(&ph), 0);
+    assert_eq!(l.honours_of(&ph), vec![hx(&give), hx(&take), hx(&none)]);
+
+    // Another relay gets them in another order and agrees.
+    let mut l2 = ledger();
+    l2.issuers.insert(pk(&BACKUP));
+    for r in [&none, &give, &take] {
+        l2.submit(r, None, Source::Member, T0, None).unwrap();
+    }
+    assert_eq!(l2.badges_of(&ph), 0);
+    assert_eq!(l2.honours_of(&ph), l.honours_of(&ph));
+
+    // An untrusted key can't give or take.
+    let fake = honour_at(&[0x57; 32], &p, rep::BADGE_OFFICIAL, 9, T0 + 9000);
+    assert!(l.submit(&fake, None, Source::Member, T0, None).is_err());
+    assert_eq!(l.badges_of(&ph), 0);
 }

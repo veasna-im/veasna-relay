@@ -17,6 +17,11 @@ use crate::{
     reputation::{self as rep, Level, NameKind},
 };
 
+/// Most badge certificates kept per person.
+pub const MAX_HONOURS: usize = 32;
+/// The relay witness queue is retired (owner and Verified confirmations happen peer-to-peer).
+const RETIRED_WITNESS_QUEUE: bool = true;
+
 const DAY: i64 = 86_400_000;
 /// Most reports one person may file per day, and the longest reason.
 pub const REPORTS_PER_DAY: usize = 10;
@@ -247,7 +252,11 @@ pub struct Ledger {
     endorsements: HashMap<String, HashMap<String, Endorsed>>,
     /// endorser → issued times of what they gave.
     given: HashMap<String, Vec<i64>>,
+    /// subject → badges of their newest certificate.
     badges: HashMap<String, u32>,
+    /// subject → every badge certificate kept (hex), newest last; at most [`MAX_HONOURS`].
+    #[serde(default)]
+    honours: HashMap<String, Vec<String>>,
     /// subject → serial → points.
     grants: HashMap<String, BTreeMap<u64, u32>>,
     /// subject → (issued, serial, set).
@@ -370,6 +379,14 @@ impl Ledger {
         v
     }
 
+    /// A person's badge certificates, oldest first (the last decides their badges).
+    pub fn honours_of(&self, root: &str) -> Vec<String> {
+        self.honours
+            .get(&self.canonical(root))
+            .cloned()
+            .unwrap_or_default()
+    }
+
     pub fn badges_of(&self, root: &str) -> u32 {
         self.aliases(root)
             .iter()
@@ -459,7 +476,28 @@ impl Ledger {
             return Ok(Applied::Duplicate);
         }
         self.seen_recs.insert(k.clone());
-        *self.badges.entry(hx(&h.subject)).or_default() |= h.badges;
+        let subject = hx(&h.subject);
+        let list = self.honours.entry(subject.clone()).or_default();
+        list.push(k.clone());
+        // Newest last: issued time, then serial, then the bytes (every relay agrees).
+        let key = |x: &String| {
+            let h = hex::decode(x).and_then(|b| rep::parse_honour(&b));
+            (
+                h.as_ref().map_or(0, |h| h.issued_ms),
+                h.as_ref().map_or(0, |h| h.serial),
+                x.clone(),
+            )
+        };
+        list.sort_by_key(key);
+        if list.len() > MAX_HONOURS {
+            list.drain(..list.len() - MAX_HONOURS);
+        }
+        let newest = list
+            .last()
+            .and_then(|x| hex::decode(x))
+            .and_then(|b| rep::parse_honour(&b))
+            .map_or(0, |h| h.badges);
+        self.badges.insert(subject, newest);
         self.log(Item::Honour { rec: k });
         Ok(Applied::New)
     }
@@ -1034,12 +1072,16 @@ impl Ledger {
         n
     }
 
-    /// Name certificates a Verified member (or an issuer) may witness: confirmed by the
-    /// registrar and another relay, not witnessed by them yet.
+    /// Retired: the owner and Verified members now confirm names peer-to-peer, the first time
+    /// they and the holder have both written in a chat (PROTOCOL.md §2.7.3); the holder hands the
+    /// witness in. Always empty; kept so older apps get an answer.
     pub fn witness_queue(&self, member: &[u8; 32], now: i64) -> Result<Vec<String>, Reject> {
         let m = hx(member);
         if !self.is_issuer(member) && self.badges_of(&m) & rep::BADGE_VERIFIED == 0 {
             return Err(Reject::NotAllowed);
+        }
+        if RETIRED_WITNESS_QUEUE {
+            return Ok(Vec::new());
         }
         let used = self
             .member_witnessed
