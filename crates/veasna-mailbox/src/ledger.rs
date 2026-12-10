@@ -223,6 +223,9 @@ pub struct Standing {
     pub witnesses: Vec<String>,
     /// What name the holder may ask for now: `first`, `change`, `repick` or empty.
     pub may_pick: String,
+    /// The `seq` the holder's next name request must carry.
+    #[serde(default)]
+    pub next_name_seq: u16,
 }
 
 /// The ledger.
@@ -1144,6 +1147,7 @@ impl Ledger {
                 .map(|n| n.witnesses.values().cloned().collect())
                 .unwrap_or_default(),
             may_pick: self.may_pick(&r, level).to_string(),
+            next_name_seq: self.picks.get(&r).map(|p| p.seq).unwrap_or(0).saturating_add(1),
         }
     }
 
