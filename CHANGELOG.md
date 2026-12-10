@@ -7,6 +7,11 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- **Late copies of collected mail are duplicates**: `put` answers `duplicate` for an envelope
+  its owner already fetched in the last 7 days (its `fetched` stamp is still kept), not only for
+  mail held now. A copy that arrives after the owner has the mail, such as a Mini LAN Agent
+  handing over mail it couldn't deliver (ImCloud relay hand-off) or a sender's retry, is no
+  longer stored and fetched a second time, and the sender learns the mailbox already had it.
 - **Rendezvous slots** (`[endpoint.rendezvous]`, protocol version 3, feature `rendezvous`,
   documented in `PROTOCOL.md`; ImCloud Issue #391): short-lived meeting points for pairing codes.
   `rdv_open` hands out a slot number from the configured range, `rdv_join` takes only the first

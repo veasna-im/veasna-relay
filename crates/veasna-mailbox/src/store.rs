@@ -409,6 +409,16 @@ impl Mailboxes {
         if self.ids.contains_key(&id) {
             return PutOutcome::Refused(Refusal::Duplicate);
         }
+        // Mail its owner already fetched (its `fetched` stamp is kept for a week after it is
+        // gone): a late copy, such as an agent handing over mail it couldn't deliver, or a
+        // sender's retry, would only be fetched again.
+        if self
+            .old_stamps
+            .get(&id)
+            .is_some_and(|(_, st)| st.iter().any(|s| s.ev == StampEvent::Fetched))
+        {
+            return PutOutcome::Refused(Refusal::Duplicate);
+        }
         let secured = b.secured;
         let listed = pass
             .and_then(|p| p.valid_for(&id))
@@ -664,7 +674,21 @@ mod tests {
         m.fetch(&tag, next, 100, std::slice::from_ref(&first), None, 2000 + DAY)
             .unwrap();
         assert_eq!(m.mail_count(), 4);
-        assert_eq!(m.stamps(&[first]).len(), 2, "held + fetched kept after delete");
+        assert_eq!(
+            m.stamps(&[first.clone()]).len(),
+            2,
+            "held + fetched kept after delete"
+        );
+
+        // A late copy of mail already collected is a duplicate, not new mail.
+        let late = serde_json::json!({ "v": 1, "id": first.clone(), "mailbox_tag": tag, "ciphertext": "00" });
+        assert_eq!(
+            m.put(late.clone(), Some(&p), "s9", Some(&holder), 3000 + DAY),
+            PutOutcome::Refused(Refusal::Duplicate)
+        );
+        // Once its stamps are gone (a week), the relay can't tell any more.
+        m.prune(3000 + 9 * DAY);
+        assert!(m.stamps(&[first]).is_empty());
     }
 
     /// ImCloud Issue #230: a device's ML-DSA-65 key is pinned at its first registration that
