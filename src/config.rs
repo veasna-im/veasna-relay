@@ -250,6 +250,103 @@ pub struct EndpointSection {
     /// `[endpoint.rendezvous]`: short-lived meeting slots for pairing codes (protocol version 3).
     #[serde(default)]
     pub rendezvous: RendezvousSection,
+    /// `[endpoint.reputation]`: the reputation ledger, score stamps, `@@usernames` and the
+    /// member directory (veasna-core PROTOCOL.md §2.7). Needs the mailbox.
+    #[serde(default)]
+    pub reputation: ReputationSection,
+}
+
+/// `[endpoint.reputation]` — what a relay in the signed relay list keeps for reputation.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReputationSection {
+    /// Keep the ledger (default `false`).
+    #[serde(default)]
+    pub enabled: bool,
+    /// Where the ledger is kept between restarts (a JSON snapshot).
+    #[serde(default = "default_rep_state")]
+    pub state_file: PathBuf,
+    /// The relays of the signed relay list (endpoint ids, hex), **in the list's order**: the
+    /// first two are the `@@username` registrars (primary, backup). Their stamps and witnesses
+    /// count, and only they may sync with this relay. Include this relay.
+    #[serde(default)]
+    pub relays: Vec<String>,
+    /// Relays to pull the ledger from: `"<endpoint id>@<relay url>"`.
+    #[serde(default)]
+    pub peers: Vec<String>,
+    /// Trusted issuer keys (hex). Default: the project owner's two keys.
+    #[serde(default = "default_rep_issuers")]
+    pub issuers: Vec<String>,
+    /// How often to pull from peers, in seconds (default 60).
+    #[serde(default = "default_rep_sync_secs")]
+    pub sync_secs: u64,
+    /// Proof of work a New identity (or one with no mailbox here) makes before writing, in
+    /// leading zero bits (default 16; 0 = off).
+    #[serde(default = "default_rep_pow_bits")]
+    pub pow_bits: u32,
+    /// Requests per minute per client (IP and endpoint): writes, reads and searches.
+    #[serde(default = "default_rep_writes")]
+    pub writes_per_minute: u32,
+    #[serde(default = "default_rep_reads")]
+    pub reads_per_minute: u32,
+    #[serde(default = "default_rep_searches")]
+    pub searches_per_minute: u32,
+    /// Everyone together, per second; above it searches and resubmissions are answered `busy`.
+    #[serde(default = "default_rep_ops")]
+    pub ops_per_second: u32,
+}
+
+impl Default for ReputationSection {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            state_file: default_rep_state(),
+            relays: Vec::new(),
+            peers: Vec::new(),
+            issuers: default_rep_issuers(),
+            sync_secs: default_rep_sync_secs(),
+            pow_bits: default_rep_pow_bits(),
+            writes_per_minute: default_rep_writes(),
+            reads_per_minute: default_rep_reads(),
+            searches_per_minute: default_rep_searches(),
+            ops_per_second: default_rep_ops(),
+        }
+    }
+}
+
+fn default_rep_state() -> PathBuf {
+    PathBuf::from("/var/lib/veasna-relay/reputation.json")
+}
+
+fn default_rep_issuers() -> Vec<String> {
+    veasna_mailbox::reputation::OWNER_ISSUERS
+        .iter()
+        .map(|s| s.to_string())
+        .collect()
+}
+
+fn default_rep_sync_secs() -> u64 {
+    60
+}
+
+fn default_rep_pow_bits() -> u32 {
+    16
+}
+
+fn default_rep_writes() -> u32 {
+    30
+}
+
+fn default_rep_reads() -> u32 {
+    120
+}
+
+fn default_rep_searches() -> u32 {
+    30
+}
+
+fn default_rep_ops() -> u32 {
+    500
 }
 
 /// `[endpoint.rendezvous]` — slots where two apps sharing a short code meet (see `PROTOCOL.md`).
@@ -409,6 +506,7 @@ impl Default for EndpointSection {
             idle_timeout_secs: default_idle_secs(),
             mailbox: MailboxSection::default(),
             rendezvous: RendezvousSection::default(),
+            reputation: ReputationSection::default(),
         }
     }
 }
@@ -634,6 +732,30 @@ impl Config {
             && self.endpoint.rendezvous.slot_range().is_none()
         {
             bail!("endpoint.rendezvous.slots must be \"first-last\" within 0-999, e.g. \"0-449\"");
+        }
+        let rep = &self.endpoint.reputation;
+        if self.endpoint.enabled && rep.enabled {
+            if !self.endpoint.mailbox.enabled {
+                bail!(
+                    "[endpoint.reputation] needs [endpoint.mailbox] enabled (members prove who they are by registering)"
+                );
+            }
+            for k in rep.relays.iter().chain(rep.issuers.iter()) {
+                if veasna_mailbox::hex::decode_array::<32>(k).is_none() {
+                    bail!("endpoint.reputation: {k:?} is not a 64-hex key");
+                }
+            }
+            for p in &rep.peers {
+                let ok = p.split_once('@').is_some_and(|(id, url)| {
+                    veasna_mailbox::hex::decode_array::<32>(id).is_some() && reqwest::Url::parse(url).is_ok()
+                });
+                if !ok {
+                    bail!("endpoint.reputation.peers: {p:?} must be \"<endpoint id>@<relay url>\"");
+                }
+            }
+            if rep.pow_bits > 24 {
+                bail!("endpoint.reputation.pow_bits is at most 24");
+            }
         }
         if self.endpoint.enabled {
             if self.tls.is_some() && !self.files.enabled {

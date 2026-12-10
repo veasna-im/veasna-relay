@@ -12,6 +12,7 @@ pub mod front;
 pub mod health;
 pub mod reload;
 pub mod rendezvous;
+pub mod reputation;
 pub mod server;
 
 pub use access::{AccessMode, RelayAccess};

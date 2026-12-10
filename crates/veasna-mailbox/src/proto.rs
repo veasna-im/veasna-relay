@@ -165,9 +165,182 @@ pub enum MailboxFrame {
     },
 }
 
+/// Signature-free proof of work: `SHA-256(POW_DOMAIN ‖ session challenge ‖ nonce)` must start
+/// with `bits` zero bits. A New identity makes one per session before writing reputation records.
+pub const POW_DOMAIN: &[u8] = b"veasna-rep-pow-v1";
+
+pub fn pow_ok(challenge: &[u8; 32], nonce: &[u8], bits: u32) -> bool {
+    if nonce.len() > 32 {
+        return false;
+    }
+    let mut m = POW_DOMAIN.to_vec();
+    m.extend_from_slice(challenge);
+    m.extend_from_slice(nonce);
+    let h = crate::reputation::sha256(&m);
+    let zeros = h
+        .iter()
+        .position(|b| *b != 0)
+        .map_or(256, |i| i as u32 * 8 + h[i].leading_zeros());
+    zeros >= bits
+}
+
+/// Finds a nonce for [`pow_ok`] (about `2^bits` hashes).
+pub fn solve_pow(challenge: &[u8; 32], bits: u32) -> Vec<u8> {
+    (0u64..)
+        .map(|n| n.to_be_bytes().to_vec())
+        .find(|n| pow_ok(challenge, n, bits))
+        .unwrap_or_default()
+}
+
+/// One record handed in, with what goes with it (an endorser's stamp, a thumbnail).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepRecord {
+    pub rec: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub extra: String,
+}
+
+/// Reputation frames (`reputation` feature, veasna-core PROTOCOL.md §2.7). `root` names which
+/// of the session's registered identities asks (default: the first registered).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "t", rename_all = "snake_case")]
+pub enum RepFrame {
+    /// Proof of work for this session ([`pow_ok`] over the `welcome` challenge).
+    RepPow {
+        nonce: String,
+    },
+    /// A person's score stamp (anyone may ask; asking for your own keeps your name active).
+    RepStamp {
+        root: String,
+    },
+    RepStampOk {
+        stamp: String,
+    },
+    /// What the holder may see about themselves.
+    RepStanding {
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        root: String,
+    },
+    RepStandingOk {
+        standing: crate::ledger::Standing,
+    },
+    /// An endorsement with its evidence: the endorser's own stamp (normal users) and badges.
+    RepEndorse {
+        e: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        stamp: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        badges: Vec<String>,
+    },
+    /// Any other signed records: badges, owner records, witnesses, profiles. `recalc`: the
+    /// holder resubmits all their evidence (once a day).
+    RepSubmit {
+        recs: Vec<RepRecord>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        recalc: bool,
+    },
+    /// One result per record: `new`, `duplicate` or why it was refused.
+    RepResults {
+        results: Vec<String>,
+    },
+    /// Ask the registrar for a name: `sig` over the name request (§2.7.2).
+    RepName {
+        name: String,
+        seq: u16,
+        kind: u8,
+        sig: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        root: String,
+    },
+    RepNameOk {
+        cert: String,
+    },
+    /// A person's name certificate and its witnesses.
+    RepCert {
+        root: String,
+    },
+    RepCertOk {
+        cert: String,
+        witnesses: Vec<String>,
+    },
+    /// Directory: an exact `@@name`, or a search.
+    RepLookup {
+        name: String,
+    },
+    RepSearch {
+        q: String,
+    },
+    RepDir {
+        results: Vec<crate::ledger::DirEntry>,
+    },
+    /// A public thumbnail by its SHA-256.
+    RepThumb {
+        sha: String,
+    },
+    RepThumbOk {
+        data: String,
+    },
+    /// Name certificates a Verified member may witness.
+    RepWitnessQueue {
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        root: String,
+    },
+    RepWitnessQueueOk {
+        certs: Vec<String>,
+    },
+    /// Report a person to the owner's review queue.
+    RepReport {
+        subject: String,
+        #[serde(default)]
+        reason: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        root: String,
+    },
+    RepOk {},
+    /// The owner's review queue (issuer keys only).
+    RepReports {
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        root: String,
+    },
+    RepReportsOk {
+        reports: Vec<crate::ledger::Report>,
+    },
+    /// Take (or keep) the identity's task lease for this device.
+    RepLease {
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        root: String,
+    },
+    RepLeaseOk {
+        device: String,
+        until: i64,
+        mine: bool,
+    },
+    /// Relay to relay: the ledger after `since`.
+    RepSync {
+        since: u64,
+        #[serde(default)]
+        max: usize,
+    },
+    RepSyncOk {
+        items: Vec<crate::ledger::Item>,
+        next: u64,
+        last: u64,
+    },
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proof_of_work() {
+        let c = [7u8; 32];
+        let n = solve_pow(&c, 12);
+        assert!(pow_ok(&c, &n, 12));
+        assert!(!pow_ok(&[8; 32], &n, 12) || !pow_ok(&[8; 32], &n, 16));
+        let f: RepFrame = serde_json::from_str(r#"{"t":"rep_stamp","root":"ab"}"#).unwrap();
+        assert_eq!(f, RepFrame::RepStamp { root: "ab".into() });
+    }
 
     #[test]
     fn frames_are_tagged_json() {

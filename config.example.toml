@@ -60,6 +60,20 @@ http_bind = "[::]:80"
 # mail_ttl_days = 7
 # intro_issuers = []     # other relays (endpoint ids) whose intro tickets count here; ImCloud: n0, n1
 
+# Reputation (veasna-core PROTOCOL.md §2.7): only relays in the signed relay list. Needs the mailbox.
+# [endpoint.reputation]
+# enabled = false
+# state_file = "/var/lib/veasna-relay/reputation.json"
+# relays = []              # the signed list's relays (endpoint ids) in its order; the first two are registrars
+# peers = []               # "<endpoint id>@<relay url>" to pull the ledger from, e.g. the other listed relays
+# issuers = [...]          # default: the project owner's two keys
+# sync_secs = 60
+# pow_bits = 16            # proof of work before a New identity writes
+# writes_per_minute = 30
+# reads_per_minute = 120
+# searches_per_minute = 30
+# ops_per_second = 500
+
 # Rendezvous slots (protocol version 3): two apps sharing a short pairing code meet here.
 # Give each relay its own range of slot numbers (0-999) and list it in the signed relay list.
 # [endpoint.rendezvous]

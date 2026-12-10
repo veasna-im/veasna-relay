@@ -187,6 +187,12 @@ struct Counter {
     n: u32,
 }
 
+/// The largest envelope (its JSON) a sender at `level` may leave: their relay file size,
+/// encoded (base64 or hex grows it up to twice), plus room for the envelope's fields.
+pub fn envelope_bytes_for(level: crate::reputation::Level) -> usize {
+    crate::reputation::limits(level).relay_file_bytes * 2 + 16 * 1024
+}
+
 /// Fetched mail's stamps are kept this long after the mail is gone, so a sender can still ask.
 const STAMP_KEEP_MS: i64 = 7 * DAY;
 
@@ -216,6 +222,10 @@ pub struct Mailboxes {
     /// Relays whose intro tickets count here (their endpoint ids, hex). Set by the holder.
     #[serde(skip)]
     pub intro_issuers: HashSet<String>,
+    /// Reputation levels of registered owners (mailbox tag → level, veasna-core §2.7). Set by
+    /// a holder that keeps the reputation ledger; it picks each owner's limits.
+    #[serde(skip)]
+    pub levels: HashMap<String, u8>,
     next_seq: u64,
     total_bytes: usize,
     #[serde(skip)]
@@ -445,6 +455,24 @@ impl Mailboxes {
         signer: Option<&dyn StampSigner>,
         now: i64,
     ) -> PutOutcome {
+        self.put_from(envelope, pass, intro, sender, None, signer, now)
+    }
+
+    /// Like [`Mailboxes::put_intro`], from a sender whose reputation level is known
+    /// (`sender_level`: they registered their own mailbox in the session). Their level sets the
+    /// largest envelope (its relay file size) and how many request-inbox messages they may
+    /// leave per day across all mailboxes here. `None` keeps the plain limits.
+    #[allow(clippy::too_many_arguments)]
+    pub fn put_from(
+        &mut self,
+        envelope: serde_json::Value,
+        pass: Option<&MailPass>,
+        intro: Option<&MailIntro>,
+        sender: &str,
+        sender_level: Option<u8>,
+        signer: Option<&dyn StampSigner>,
+        now: i64,
+    ) -> PutOutcome {
         let s = |k: &str| envelope.get(k).and_then(|v| v.as_str()).and_then(hex::key32);
         let (Some(id), Some(tag)) = (s("id"), s("mailbox_tag")) else {
             return PutOutcome::Refused(Refusal::Invalid);
@@ -452,7 +480,14 @@ impl Mailboxes {
         let size = serde_json::to_vec(&envelope)
             .map(|v| v.len())
             .unwrap_or(usize::MAX);
-        if size > self.limits.max_envelope_bytes {
+        let level = sender_level.and_then(crate::reputation::Level::from_u8);
+        let max_size = match level {
+            Some(l) if l > crate::reputation::Level::New => {
+                self.limits.max_envelope_bytes.max(envelope_bytes_for(l))
+            }
+            _ => self.limits.max_envelope_bytes,
+        };
+        if size > max_size {
             return PutOutcome::Refused(Refusal::Invalid);
         }
         let Some(b) = self.boxes.get(&tag) else {
@@ -532,10 +567,22 @@ impl Mailboxes {
                     };
                     let ks = format!("req:{tag}:{}", sender.trim().to_lowercase());
                     let kb = format!("req:{tag}");
-                    if !left(self, &ks, per_sender) || !left(self, &kb, per_box) {
+                    // By level: request-inbox messages a sender leaves per day, all mailboxes.
+                    let out = level.map(|l| {
+                        (
+                            format!("reqout:{}", sender.trim().to_lowercase()),
+                            crate::reputation::limits(l).request_inbox_per_day,
+                        )
+                    });
+                    if !left(self, &ks, per_sender)
+                        || !left(self, &kb, per_box)
+                        || out.as_ref().is_some_and(|(k, max)| !left(self, k, *max))
+                    {
                         return PutOutcome::Refused(Refusal::NoPass);
                     }
-                    self.consume(ks, DAY, per_sender, now) && self.consume(kb, DAY, per_box, now)
+                    self.consume(ks, DAY, per_sender, now)
+                        && self.consume(kb, DAY, per_box, now)
+                        && out.is_none_or(|(k, max)| self.consume(k, DAY, max, now))
                 }
             };
             if !ok {
@@ -664,7 +711,15 @@ impl Mailboxes {
         if !self.boxes.contains_key(&tag) {
             return Err(Refusal::NotRegistered);
         }
-        let max = self.limits.intro_open_per_sender;
+        // By level: people a sender may have intros waiting with.
+        let max = match self
+            .levels
+            .get(&tag)
+            .and_then(|l| crate::reputation::Level::from_u8(*l))
+        {
+            Some(l) => crate::reputation::limits(l).open_intros,
+            None => self.limits.intro_open_per_sender,
+        };
         let ttl = self.limits.intro_ttl_ms;
         let open = self.tickets.entry(tag).or_default();
         open.retain(|x| x.expires_ms > now);
@@ -966,7 +1021,7 @@ mod tests {
             .unwrap();
         assert_eq!(m.mail_count(), 4);
         assert_eq!(
-            m.stamps(&[first.clone()]).len(),
+            m.stamps(std::slice::from_ref(&first)).len(),
             2,
             "held + fetched kept after delete"
         );
@@ -1050,5 +1105,60 @@ mod tests {
             "a visitor registration doesn't shorten a member's"
         );
         assert!(!m.mailbox(&tag).unwrap().visitor);
+    }
+
+    #[test]
+    fn limits_follow_the_reputation_level() {
+        let mut m = Mailboxes::new(Limits {
+            request_inbox_per_day: 1000,
+            request_inbox_per_sender_per_day: 1000,
+            max_total_bytes: 64 * 1024 * 1024,
+            max_bytes_per_mailbox: 64 * 1024 * 1024,
+            ..Default::default()
+        });
+        let (bob, tag) = person(10);
+        m.register(&bob, Some(&[]), false, 0).unwrap();
+        let (alice, atag) = person(20);
+        m.register(&alice, None, false, 0).unwrap();
+        let relay = SeedSigner([1; 32]);
+
+        // New: 20 request-inbox messages a day across mailboxes.
+        for i in 0..20u8 {
+            assert!(matches!(
+                m.put_from(env(i, &tag), None, None, "s1", Some(0), None, 1000),
+                PutOutcome::Accepted { .. }
+            ));
+        }
+        assert_eq!(
+            m.put_from(env(30, &tag), None, None, "s1", Some(0), None, 1000),
+            PutOutcome::Refused(Refusal::NoPass)
+        );
+        // Trusted: 50.
+        assert!(matches!(
+            m.put_from(env(31, &tag), None, None, "s2", Some(1), None, 1000),
+            PutOutcome::Accepted { .. }
+        ));
+
+        // Envelope size: 256 KiB for New, the level's file size for Trusted and above.
+        let big = |id: u8, kib: usize| serde_json::json!({"v": 1, "id": hex::encode(&[id; 32]), "mailbox_tag": &tag, "ciphertext": "0".repeat(kib * 1024)});
+        assert_eq!(
+            m.put_from(big(40, 600), None, None, "s3", Some(0), None, 1000),
+            PutOutcome::Refused(Refusal::Invalid)
+        );
+        assert!(matches!(
+            m.put_from(big(41, 600), None, None, "s3", Some(1), None, 1000),
+            PutOutcome::Accepted { .. }
+        ));
+
+        // Open intros by the sender's level.
+        m.levels.insert(atag.clone(), 1);
+        for i in 0..10u8 {
+            m.issue_ticket(&atag, &hex::encode(&[i; 32]), &relay, 1000)
+                .unwrap();
+        }
+        assert_eq!(
+            m.issue_ticket(&atag, &hex::encode(&[99; 32]), &relay, 1000),
+            Err(Refusal::IntroLimit)
+        );
     }
 }
