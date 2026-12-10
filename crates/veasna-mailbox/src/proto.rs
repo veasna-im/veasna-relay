@@ -3,7 +3,13 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{hex, pass::MailPass, stamp::TransitStamp};
+use crate::{
+    hex,
+    intro::{IntroRelease, IntroTicket, MailIntro},
+    pass::MailPass,
+    stamp::TransitStamp,
+    store::OpenTicket,
+};
 
 /// Protocol version that adds the mailbox.
 pub const MAILBOX_VERSION: u32 = 2;
@@ -84,11 +90,15 @@ pub enum MailboxFrame {
         secured: bool,
         passes: usize,
     },
-    /// Leave mail. `passes`: a pass signature for each envelope that has one.
+    /// Leave mail. `passes`: a pass signature for each envelope that has one. `intros`: the
+    /// intro ticket of each envelope that carries an intro message (relays without the `intro`
+    /// feature ignore the field and take it as a plain request).
     Put {
         envelopes: Vec<serde_json::Value>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         passes: Vec<MailPass>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        intros: Vec<MailIntro>,
     },
     PutResult {
         items: Vec<PutItem>,
@@ -119,6 +129,39 @@ pub enum MailboxFrame {
     },
     StampList {
         stamps: Vec<TransitStamp>,
+    },
+    /// Intro feature: a ticket for one intro of the owner of `mailbox` (registered in this
+    /// session), `h` being [`crate::intro::intro_hash`]. Refused with `intro_limit` while they
+    /// hold 3 open tickets.
+    IntroTicket {
+        mailbox: String,
+        h: String,
+    },
+    IntroTicketOk {
+        ticket: IntroTicket,
+        open: Vec<OpenTicket>,
+    },
+    /// The open tickets of `mailbox` (registered in this session).
+    IntroOpen {
+        mailbox: String,
+    },
+    /// Frees tickets of `mailbox` (registered in this session) with the releases of recipients
+    /// who accepted; answered with `intro_open_list`.
+    IntroRelease {
+        mailbox: String,
+        releases: Vec<IntroRelease>,
+    },
+    IntroOpenList {
+        open: Vec<OpenTicket>,
+    },
+    /// The owner of `mailbox` (registered in this session) answered intros from these senders'
+    /// pass keys, so each may send a new one.
+    IntroDone {
+        mailbox: String,
+        keys: Vec<String>,
+    },
+    IntroDoneOk {
+        cleared: usize,
     },
 }
 

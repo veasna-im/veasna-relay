@@ -89,6 +89,7 @@ pub fn features(mailbox: bool, assist: bool, rendezvous: bool) -> Vec<String> {
     let mut f = vec!["keepalive".to_string()];
     if mailbox {
         f.push("mailbox".into());
+        f.push("intro".into());
         if assist {
             f.push("assist".into());
         }
@@ -389,10 +390,11 @@ impl MailboxService {
     /// Opens the store from its snapshot (or empty). Stamps are signed with the endpoint's key.
     pub fn open(cfg: &crate::config::MailboxSection, key: &SecretKey) -> Self {
         let limits = cfg.limits();
-        let store = std::fs::read(&cfg.state_file)
+        let mut store = std::fs::read(&cfg.state_file)
             .ok()
             .and_then(|b| Mailboxes::restore(&b, limits.clone()))
             .unwrap_or_else(|| Mailboxes::new(limits));
+        store.intro_issuers = cfg.intro_issuers.iter().filter_map(|k| mhex::key32(k)).collect();
         tracing::info!(
             mailboxes = store.mailbox_count(),
             mail = store.mail_count(),
@@ -494,6 +496,7 @@ impl MailboxService {
         &self,
         envelopes: Vec<serde_json::Value>,
         passes: Vec<veasna_mailbox::MailPass>,
+        intros: Vec<veasna_mailbox::MailIntro>,
         sender: &str,
     ) -> Vec<PutItem> {
         let now = now_ms();
@@ -501,6 +504,11 @@ impl MailboxService {
             .into_iter()
             .take(proto::MAX_PUT)
             .map(|p| (p.id.trim().to_lowercase(), p))
+            .collect();
+        let intros: std::collections::HashMap<String, veasna_mailbox::MailIntro> = intros
+            .into_iter()
+            .take(proto::MAX_PUT)
+            .map(|i| (i.id.trim().to_lowercase(), i))
             .collect();
         let mut out = Vec::new();
         let mut any = false;
@@ -513,7 +521,14 @@ impl MailboxService {
                     .unwrap_or("")
                     .trim()
                     .to_lowercase();
-                let item = match s.put(e, passes.get(&id), sender, Some(&self.signer), now) {
+                let item = match s.put_intro(
+                    e,
+                    passes.get(&id),
+                    intros.get(&id),
+                    sender,
+                    Some(&self.signer),
+                    now,
+                ) {
                     PutOutcome::Accepted { stamp } => {
                         any = true;
                         PutItem {
@@ -569,6 +584,45 @@ impl MailboxService {
             items,
             next_seq: next,
         })
+    }
+}
+
+impl MailboxService {
+    /// Answers an intro frame for `mailbox`, which this session registered.
+    fn intro(&self, f: MailboxFrame) -> serde_json::Value {
+        let now = now_ms();
+        let mut s = self.lock();
+        let out = match f {
+            MailboxFrame::IntroTicket { mailbox, h } => match s.issue_ticket(&mailbox, &h, &self.signer, now)
+            {
+                Ok(ticket) => Ok(MailboxFrame::IntroTicketOk {
+                    ticket,
+                    open: s.open_tickets(&mailbox, now),
+                }),
+                Err(Refusal::IntroLimit) => Err((
+                    "intro_limit",
+                    "intros are waiting with 3 people: wait for an answer or a week",
+                )),
+                Err(_) => Err(("refused", "not a registered mailbox or a bad hash")),
+            },
+            MailboxFrame::IntroOpen { mailbox } => Ok(MailboxFrame::IntroOpenList {
+                open: s.open_tickets(&mailbox, now),
+            }),
+            MailboxFrame::IntroRelease { mailbox, releases } => {
+                s.release_tickets(&mailbox, &releases, now);
+                Ok(MailboxFrame::IntroOpenList {
+                    open: s.open_tickets(&mailbox, now),
+                })
+            }
+            MailboxFrame::IntroDone { mailbox, keys } => Ok(MailboxFrame::IntroDoneOk {
+                cleared: s.intro_done(&mailbox, &keys),
+            }),
+            _ => Err(("unexpected", "not an intro frame")),
+        };
+        match out {
+            Ok(f) => serde_json::to_value(f).unwrap_or_default(),
+            Err((c, m)) => err(c, m),
+        }
     }
 }
 
@@ -731,10 +785,29 @@ async fn serve_session(
                         }
                         Err(m) => err("refused", m),
                     },
-                    MailboxFrame::Put { envelopes, passes } => {
-                        serde_json::to_value(MailboxFrame::PutResult {
-                            items: mb.put(envelopes, passes, &sender),
-                        })?
+                    MailboxFrame::Put {
+                        envelopes,
+                        passes,
+                        intros,
+                    } => serde_json::to_value(MailboxFrame::PutResult {
+                        items: mb.put(envelopes, passes, intros, &sender),
+                    })?,
+                    f @ (MailboxFrame::IntroTicket { .. }
+                    | MailboxFrame::IntroOpen { .. }
+                    | MailboxFrame::IntroRelease { .. }
+                    | MailboxFrame::IntroDone { .. }) => {
+                        let m = match &f {
+                            MailboxFrame::IntroTicket { mailbox, .. }
+                            | MailboxFrame::IntroOpen { mailbox }
+                            | MailboxFrame::IntroRelease { mailbox, .. }
+                            | MailboxFrame::IntroDone { mailbox, .. } => mailbox.trim().to_lowercase(),
+                            _ => String::new(),
+                        };
+                        if own.contains(&m) {
+                            mb.intro(f)
+                        } else {
+                            err("forbidden", "register this mailbox in this session first")
+                        }
                     }
                     MailboxFrame::Fetch {
                         mailbox: m,

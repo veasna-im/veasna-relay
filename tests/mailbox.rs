@@ -191,6 +191,7 @@ async fn secured_mailbox_round_trip() {
         .mailbox(&MailboxFrame::Put {
             envelopes: vec![envelope(1, &hex::encode(&mailbox_tag(&bob_root)))],
             passes: vec![MailPass::new(&pass_seed, &id).unwrap()],
+            intros: vec![],
         })
         .await
         .unwrap();
@@ -224,6 +225,7 @@ async fn secured_mailbox_round_trip() {
             .mailbox(&MailboxFrame::Put {
                 envelopes: vec![envelope(100 + i, &tag)],
                 passes: vec![],
+                intros: vec![],
             })
             .await
             .unwrap()
@@ -281,4 +283,133 @@ async fn secured_mailbox_round_trip() {
         (1, 20)
     );
     relay.shutdown().await;
+}
+
+/// Registers a person (root seed `root`, device signing seed `root + 1`) in a session.
+async fn register(s: &mut KeepAlive, relay_id: &[u8; 32], root: u8) -> (String, [u8; 32]) {
+    let root_pub = veasna_mailbox::ed::public(&[root; 32]);
+    let cert = sign_device_cert(
+        &[root; 32],
+        &veasna_mailbox::ed::public(&[root + 1; 32]),
+        &[0; 32],
+        1,
+        0,
+        0,
+    );
+    let challenge = s.challenge().unwrap();
+    let r = s
+        .mailbox(&MailboxFrame::Register {
+            cert: hex::encode(&cert),
+            sig: sign_register(&[root + 1; 32], relay_id, &challenge),
+            passes: Some(vec![]),
+            visitor: false,
+            pq_key: String::new(),
+            pq_sig: String::new(),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(r, MailboxFrame::Registered { .. }), "{r:?}");
+    (hex::encode(&mailbox_tag(&root_pub)), root_pub)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn intro_tickets_over_a_session() {
+    use veasna_mailbox::intro::{IntroRelease, MailIntro, intro_hash, sign_release};
+    let dir = tempfile::tempdir().unwrap();
+    let relay = veasna_relay::start(&config(dir.path())).await.unwrap();
+    let url: RelayUrl = format!("http://{}", relay.http_addr().unwrap()).parse().unwrap();
+    let relay_id = *relay.endpoint().unwrap().endpoint.id().as_bytes();
+
+    let (_ca, mut alice) = session(&relay, &url, 2).await;
+    let Frame::Welcome { features, .. } = &alice.welcome else {
+        panic!()
+    };
+    assert!(features.iter().any(|f| f == "intro"));
+    // A ticket needs one's own mailbox registered in this session.
+    let r = alice
+        .request(&serde_json::json!({"t": "intro_ticket", "mailbox": "ab".repeat(32), "h": "cd".repeat(32)}))
+        .await
+        .unwrap();
+    assert_eq!(r["code"], "forbidden");
+    let (alice_tag, _) = register(&mut alice, &relay_id, 30).await;
+    let (_cb, mut bob) = session(&relay, &url, 2).await;
+    let (bob_tag, bob_root) = register(&mut bob, &relay_id, 40).await;
+
+    // Three people, then a refusal.
+    let mut first = None;
+    for i in 0..4u8 {
+        let nonce = [i + 1; 32];
+        let root = if i == 0 { bob_root } else { [i; 32] };
+        let h = hex::encode(&intro_hash(&nonce, &root));
+        let r = alice
+            .request(&serde_json::json!({"t": "intro_ticket", "mailbox": alice_tag, "h": h}))
+            .await
+            .unwrap();
+        if i < 3 {
+            assert_eq!(r["t"], "intro_ticket_ok", "{r}");
+            assert_eq!(r["open"].as_array().unwrap().len(), i as usize + 1);
+            if i == 0 {
+                first = Some((nonce, serde_json::from_value(r["ticket"].clone()).unwrap()));
+            }
+        } else {
+            assert_eq!(r["code"], "intro_limit", "{r}");
+        }
+    }
+    let (nonce, ticket): ([u8; 32], veasna_mailbox::IntroTicket) = first.unwrap();
+
+    // The intro to Bob; a second one from Alice waits on the first.
+    let pass = derive_pass_seed(&[30; 32], &bob_root);
+    let put = |id: u8| MailboxFrame::Put {
+        envelopes: vec![envelope(id, &bob_tag)],
+        passes: vec![],
+        intros: vec![MailIntro {
+            id: hex::encode(&[id; 32]),
+            ticket: ticket.clone(),
+            nonce: hex::encode(&nonce),
+            pass: MailPass::new(&pass, &hex::encode(&[id; 32])).unwrap(),
+        }],
+    };
+    let MailboxFrame::PutResult { items } = alice.mailbox(&put(1)).await.unwrap() else {
+        panic!()
+    };
+    assert!(items[0].ok, "{items:?}");
+    let MailboxFrame::PutResult { items } = alice.mailbox(&put(2)).await.unwrap() else {
+        panic!()
+    };
+    assert_eq!(items[0].reason, "duplicate", "a ticket is good once");
+
+    // Bob answers, then accepts: his release frees Alice's slot.
+    let r = bob
+        .mailbox(&MailboxFrame::IntroDone {
+            mailbox: bob_tag.clone(),
+            keys: vec![hex::encode(&pass_public(&pass))],
+        })
+        .await
+        .unwrap();
+    assert_eq!(r, MailboxFrame::IntroDoneOk { cleared: 1 });
+    let cert = sign_device_cert(
+        &[40; 32],
+        &veasna_mailbox::ed::public(&[41; 32]),
+        &[0; 32],
+        1,
+        0,
+        0,
+    );
+    let h = hex::decode_array::<32>(&ticket.h).unwrap();
+    let r = alice
+        .mailbox(&MailboxFrame::IntroRelease {
+            mailbox: alice_tag.clone(),
+            releases: vec![IntroRelease {
+                h: ticket.h.clone(),
+                nonce: hex::encode(&nonce),
+                cert: hex::encode(&cert),
+                sig: sign_release(&[41; 32], &h),
+            }],
+        })
+        .await
+        .unwrap();
+    let MailboxFrame::IntroOpenList { open } = r else {
+        panic!("{r:?}")
+    };
+    assert_eq!(open.len(), 2);
 }

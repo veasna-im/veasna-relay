@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     cert::{DeviceCert, mailbox_tag},
     hex,
+    intro::{IntroRelease, IntroTicket, MailIntro, TICKET_TTL_MS},
     pass::MailPass,
     stamp::{StampEvent, StampSigner, TransitStamp},
 };
@@ -51,6 +52,9 @@ pub struct Limits {
     pub request_inbox_per_sender_per_day: u32,
     /// Most passes one registration may list.
     pub max_passes: usize,
+    /// Intros: most open tickets per sender (people with an intro waiting), and how long one lasts.
+    pub intro_open_per_sender: usize,
+    pub intro_ttl_ms: i64,
 }
 
 impl Default for Limits {
@@ -69,6 +73,8 @@ impl Default for Limits {
             request_inbox_per_day: 60,
             request_inbox_per_sender_per_day: 20,
             max_passes: 4096,
+            intro_open_per_sender: crate::intro::MAX_OPEN_TICKETS,
+            intro_ttl_ms: TICKET_TTL_MS,
         }
     }
 }
@@ -91,6 +97,10 @@ pub enum Refusal {
     Duplicate,
     /// The device's pinned ML-DSA-65 key didn't sign this registration.
     PostQuantum,
+    /// The sender already has intros waiting with as many people as allowed.
+    IntroLimit,
+    /// This sender already has an intro waiting in this mailbox.
+    IntroPending,
 }
 
 impl Refusal {
@@ -103,6 +113,8 @@ impl Refusal {
             Refusal::Invalid => "invalid",
             Refusal::Duplicate => "duplicate",
             Refusal::PostQuantum => "post_quantum",
+            Refusal::IntroLimit => "intro_limit",
+            Refusal::IntroPending => "intro_pending",
         }
     }
 }
@@ -160,6 +172,15 @@ pub struct Registered {
     pub passes: usize,
 }
 
+/// One intro ticket a sender holds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenTicket {
+    /// The ticket's hash, hex.
+    pub h: String,
+    pub issued_ms: i64,
+    pub expires_ms: i64,
+}
+
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 struct Counter {
     start_ms: i64,
@@ -183,6 +204,18 @@ pub struct Mailboxes {
     #[serde(default)]
     old_stamps: HashMap<String, (i64, Vec<TransitStamp>)>,
     counters: HashMap<String, Counter>,
+    /// Intro tickets handed out: sender's mailbox tag → open tickets.
+    #[serde(default)]
+    tickets: HashMap<String, Vec<OpenTicket>>,
+    /// Intros waiting here: `mailbox tag:sender pass key` → (ticket hash, until).
+    #[serde(default)]
+    intros_waiting: HashMap<String, (String, i64)>,
+    /// Tickets already used here: hash → until (each is good for one intro).
+    #[serde(default)]
+    used_tickets: HashMap<String, i64>,
+    /// Relays whose intro tickets count here (their endpoint ids, hex). Set by the holder.
+    #[serde(skip)]
+    pub intro_issuers: HashSet<String>,
     next_seq: u64,
     total_bytes: usize,
     #[serde(skip)]
@@ -271,6 +304,12 @@ impl Mailboxes {
             self.remove_mail(&k, seq, now);
         }
         self.counters.retain(|_, c| now - c.start_ms < 2 * DAY);
+        for t in self.tickets.values_mut() {
+            t.retain(|x| x.expires_ms > now);
+        }
+        self.tickets.retain(|_, t| !t.is_empty());
+        self.intros_waiting.retain(|_, (_, until)| *until > now);
+        self.used_tickets.retain(|_, until| *until > now);
         self.old_stamps.retain(|_, (until, _)| *until >= now);
     }
 
@@ -390,6 +429,22 @@ impl Mailboxes {
         signer: Option<&dyn StampSigner>,
         now: i64,
     ) -> PutOutcome {
+        self.put_intro(envelope, pass, None, sender, signer, now)
+    }
+
+    /// Like [`Mailboxes::put`], with the intro that came with the envelope, if any. An intro
+    /// counts only with a valid, unexpired ticket from a relay in [`Mailboxes::intro_issuers`] (or
+    /// this holder, `signer`) for this mailbox's owner and the sender's pass over the envelope id;
+    /// then the mailbox takes one waiting intro per sender. Anything else is an ordinary request.
+    pub fn put_intro(
+        &mut self,
+        envelope: serde_json::Value,
+        pass: Option<&MailPass>,
+        intro: Option<&MailIntro>,
+        sender: &str,
+        signer: Option<&dyn StampSigner>,
+        now: i64,
+    ) -> PutOutcome {
         let s = |k: &str| envelope.get(k).and_then(|v| v.as_str()).and_then(hex::key32);
         let (Some(id), Some(tag)) = (s("id"), s("mailbox_tag")) else {
             return PutOutcome::Refused(Refusal::Invalid);
@@ -420,6 +475,34 @@ impl Mailboxes {
             return PutOutcome::Refused(Refusal::Duplicate);
         }
         let secured = b.secured;
+        // An intro: (waiting key, ticket hash).
+        let intro_key = intro.and_then(|i| {
+            let own = signer.map(|sg| hex::encode(&sg.holder_public()));
+            let issuer = i.ticket.issuer.trim().to_lowercase();
+            let trusted = self.intro_issuers.contains(&issuer) || own.as_deref() == Some(issuer.as_str());
+            let root = hex::decode_array::<32>(&b.root_hex)?;
+            let nonce = hex::decode_array::<32>(&i.nonce)?;
+            let pk = i.pass.valid_for(&id)?;
+            (trusted
+                && i.id.trim().eq_ignore_ascii_case(&id)
+                && i.ticket.verify(now)
+                && i.ticket.is_for(&nonce, &root))
+            .then(|| {
+                (
+                    format!("{tag}:{}", hex::encode(&pk)),
+                    i.ticket.h.to_lowercase(),
+                    i.ticket.expires_ms,
+                )
+            })
+        });
+        if let Some((k, h, _)) = &intro_key {
+            if self.used_tickets.contains_key(h) {
+                return PutOutcome::Refused(Refusal::Duplicate);
+            }
+            if self.intros_waiting.get(k).is_some_and(|(_, until)| *until > now) {
+                return PutOutcome::Refused(Refusal::IntroPending);
+            }
+        }
         let listed = pass
             .and_then(|p| p.valid_for(&id))
             .map(|pk| hex::encode(&pk))
@@ -471,6 +554,11 @@ impl Mailboxes {
             Some(e) if e > now => e.min(ttl_end),
             _ => ttl_end,
         };
+        if let Some((k, h, until)) = intro_key {
+            let until = until.min(now + self.limits.intro_ttl_ms);
+            self.intros_waiting.insert(k, (h.clone(), until));
+            self.used_tickets.insert(h, until);
+        }
         let stamp = signer.and_then(|sg| TransitStamp::sign(sg, &id, StampEvent::Held, now));
         let seq = self.next_seq.max(1);
         self.next_seq = seq + 1;
@@ -561,6 +649,92 @@ impl Mailboxes {
         out
     }
 
+    /// Hands the owner of `sender_tag` (a mailbox this session registered) a ticket for the intro
+    /// with hash `h_hex`, unless they already hold [`Limits::intro_open_per_sender`] open tickets.
+    /// Asking again for a hash they hold gives that ticket again, with its first expiry.
+    pub fn issue_ticket(
+        &mut self,
+        sender_tag: &str,
+        h_hex: &str,
+        signer: &dyn StampSigner,
+        now: i64,
+    ) -> Result<IntroTicket, Refusal> {
+        let tag = hex::key32(sender_tag).ok_or(Refusal::Invalid)?;
+        let h = hex::key32(h_hex).ok_or(Refusal::Invalid)?;
+        if !self.boxes.contains_key(&tag) {
+            return Err(Refusal::NotRegistered);
+        }
+        let max = self.limits.intro_open_per_sender;
+        let ttl = self.limits.intro_ttl_ms;
+        let open = self.tickets.entry(tag).or_default();
+        open.retain(|x| x.expires_ms > now);
+        let t = match open.iter().find(|x| x.h == h) {
+            Some(x) => x.clone(),
+            None if open.len() >= max => return Err(Refusal::IntroLimit),
+            None => {
+                let x = OpenTicket {
+                    h,
+                    issued_ms: now,
+                    expires_ms: now + ttl,
+                };
+                open.push(x.clone());
+                self.dirty = true;
+                x
+            }
+        };
+        IntroTicket::sign(signer, &t.h, t.issued_ms, t.expires_ms).ok_or(Refusal::Invalid)
+    }
+
+    /// The open tickets of `sender_tag`, oldest first.
+    pub fn open_tickets(&self, sender_tag: &str, now: i64) -> Vec<OpenTicket> {
+        hex::key32(sender_tag)
+            .and_then(|t| self.tickets.get(&t))
+            .map(|v| v.iter().filter(|x| x.expires_ms > now).cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Frees the tickets of `sender_tag` that these releases (signed by the recipients who
+    /// accepted) name. Returns how many were freed.
+    pub fn release_tickets(&mut self, sender_tag: &str, releases: &[IntroRelease], now: i64) -> usize {
+        let Some(tag) = hex::key32(sender_tag) else {
+            return 0;
+        };
+        let freed: HashSet<String> = releases
+            .iter()
+            .take(16)
+            .filter_map(|r| r.verify(now))
+            .map(|h| hex::encode(&h))
+            .collect();
+        let Some(open) = self.tickets.get_mut(&tag) else {
+            return 0;
+        };
+        let before = open.len();
+        open.retain(|x| !freed.contains(&x.h));
+        let n = before - open.len();
+        if n > 0 {
+            self.dirty = true;
+        }
+        n
+    }
+
+    /// The owner of `mailbox` answered these senders' intros (their pass keys, hex): they no
+    /// longer wait here, so each may send a new one. Returns how many were cleared.
+    pub fn intro_done(&mut self, mailbox: &str, pass_keys: &[String]) -> usize {
+        let Some(tag) = hex::key32(mailbox) else {
+            return 0;
+        };
+        let mut n = 0;
+        for k in pass_keys.iter().take(256).filter_map(|k| hex::key32(k)) {
+            if self.intros_waiting.remove(&format!("{tag}:{k}")).is_some() {
+                n += 1;
+            }
+        }
+        if n > 0 {
+            self.dirty = true;
+        }
+        n
+    }
+
     /// Highest seq held for a mailbox (for waiters).
     pub fn last_seq(&self, mailbox: &str) -> u64 {
         hex::key32(mailbox)
@@ -588,6 +762,123 @@ mod tests {
 
     fn env(id: u8, tag: &str) -> serde_json::Value {
         serde_json::json!({ "v": 1, "id": hex::encode(&[id; 32]), "mailbox_tag": tag, "ciphertext": "00" })
+    }
+
+    #[test]
+    fn intros_three_people_per_sender_one_waiting_per_mailbox() {
+        use crate::intro::{IntroRelease, MailIntro, intro_hash, sign_release};
+        let relay = SeedSigner([1; 32]);
+        let mut home = Mailboxes::new(Limits::default());
+        let mut far = Mailboxes::new(Limits::default());
+        far.intro_issuers.insert(hex::encode(&relay.holder_public()));
+        let (alice, alice_tag) = person(10);
+        home.register(&alice, None, false, 0).unwrap();
+        let alice_seed = [10u8; 32];
+        // Four people Alice wants to meet, all on the far relay.
+        let people: Vec<(DeviceCert, String)> = (0..4).map(|i| person(20 + i * 3)).collect();
+        for (c, _) in &people {
+            far.register(c, Some(&[]), false, 0).unwrap();
+        }
+        let mut tickets = Vec::new();
+        for (i, (c, _)) in people.iter().enumerate() {
+            let nonce = [i as u8 + 1; 32];
+            let h = hex::encode(&intro_hash(&nonce, &c.root_pub));
+            let r = home.issue_ticket(&alice_tag, &h, &relay, 1_000);
+            if i < 3 {
+                tickets.push((nonce, r.unwrap()));
+            } else {
+                assert_eq!(r, Err(Refusal::IntroLimit), "a 4th person waits");
+            }
+        }
+        // Asking again for a held ticket gives it again; a stranger's session can't get one.
+        let again = home
+            .issue_ticket(&alice_tag, &tickets[0].1.h, &relay, 2_000)
+            .unwrap();
+        assert_eq!(again.issued_ms, 1_000);
+        assert_eq!(
+            home.issue_ticket(&"77".repeat(32), &tickets[0].1.h, &relay, 2_000),
+            Err(Refusal::NotRegistered)
+        );
+        assert_eq!(home.open_tickets(&alice_tag, 2_000).len(), 3);
+
+        // Bob (person 0) gets the intro; a second intro from Alice waits on the first.
+        let (bob, bob_tag) = &people[0];
+        let pass = derive_pass_seed(&alice_seed, &bob.root_pub);
+        let intro = |env_id: u8, nonce: [u8; 32], t: &crate::intro::IntroTicket| MailIntro {
+            id: hex::encode(&[env_id; 32]),
+            ticket: t.clone(),
+            nonce: hex::encode(&nonce),
+            pass: MailPass::new(&pass, &hex::encode(&[env_id; 32])).unwrap(),
+        };
+        let i1 = intro(1, tickets[0].0, &tickets[0].1);
+        assert!(matches!(
+            far.put_intro(env(1, bob_tag), None, Some(&i1), "s1", None, 3_000),
+            PutOutcome::Accepted { .. }
+        ));
+        let i2 = intro(2, tickets[0].0, &tickets[0].1);
+        assert_eq!(
+            far.put_intro(env(2, bob_tag), None, Some(&i2), "s1", None, 3_000),
+            PutOutcome::Refused(Refusal::Duplicate),
+            "a ticket is good once"
+        );
+        // A ticket for Bob can't carry an intro to Carol.
+        let (_, carol_tag) = &people[1];
+        let wrong = intro(3, tickets[0].0, &tickets[0].1);
+        let mut e = env(3, carol_tag);
+        e["x"] = 1.into();
+        assert!(
+            matches!(
+                far.put_intro(e, None, Some(&wrong), "s1", None, 3_000),
+                PutOutcome::Accepted { .. }
+            ),
+            "taken as a plain request"
+        );
+        assert!(far.intros_waiting.keys().all(|k| k.starts_with(bob_tag.as_str())));
+        // Bob answers: Alice may send him a new intro (with a new ticket).
+        assert_eq!(
+            far.intro_done(bob_tag, &[hex::encode(&crate::pass::pass_public(&pass))]),
+            1
+        );
+
+        // Bob accepts: his release frees Alice's slot; a forged one doesn't.
+        let h0 = hex::decode_array::<32>(&tickets[0].1.h).unwrap();
+        // Bob's device signing key (person 0's root seed is [20; 32]).
+        let bob_dev = sign_device_cert(
+            &[20; 32],
+            &crate::ed::public(&[21; 32]),
+            &bob.device_enc_pub,
+            1,
+            0,
+            0,
+        );
+        let rel = |seed: [u8; 32]| IntroRelease {
+            h: tickets[0].1.h.clone(),
+            nonce: hex::encode(&tickets[0].0),
+            cert: hex::encode(&bob_dev),
+            sig: sign_release(&seed, &h0),
+        };
+        assert_eq!(home.release_tickets(&alice_tag, &[rel([99; 32])], 4_000), 0);
+        assert_eq!(home.release_tickets(&alice_tag, &[rel([21; 32])], 4_000), 1);
+        assert_eq!(home.open_tickets(&alice_tag, 4_000).len(), 2);
+        let (d, _) = &people[3];
+        let h = hex::encode(&intro_hash(&[9; 32], &d.root_pub));
+        assert!(
+            home.issue_ticket(&alice_tag, &h, &relay, 4_000).is_ok(),
+            "the freed slot"
+        );
+        assert_eq!(
+            home.issue_ticket(&alice_tag, &"55".repeat(32), &relay, 4_000),
+            Err(Refusal::IntroLimit)
+        );
+        // A week on, the tickets expire and the slots are free again.
+        let week = 1_000 + TICKET_TTL_MS;
+        home.prune(week + 4_000);
+        assert!(home.open_tickets(&alice_tag, week + 4_000).is_empty());
+
+        // Survives a restart.
+        let snap = home.snapshot();
+        let back = Mailboxes::restore(&snap, Limits::default()).unwrap();
+        assert_eq!(back.tickets.len(), home.tickets.len());
     }
 
     #[test]

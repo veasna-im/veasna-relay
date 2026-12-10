@@ -351,6 +351,10 @@ pub struct MailboxSection {
     /// Longest time mail is kept, in days.
     #[serde(default = "default_mail_days")]
     pub mail_ttl_days: u32,
+    /// Other relays whose intro tickets this mailbox honours (their endpoint ids, hex): the
+    /// relays in ImCloud's signed relay list. This relay's own tickets always count.
+    #[serde(default)]
+    pub intro_issuers: Vec<String>,
 }
 
 impl Default for MailboxSection {
@@ -362,6 +366,7 @@ impl Default for MailboxSection {
             max_mailboxes: default_max_mailboxes(),
             max_total_mib: default_mailbox_total_mib(),
             mail_ttl_days: default_mail_days(),
+            intro_issuers: Vec::new(),
         }
     }
 }
