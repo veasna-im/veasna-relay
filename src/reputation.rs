@@ -30,7 +30,7 @@ use iroh::{
 use tokio::task::JoinHandle;
 use veasna_mailbox::{
     hex as mhex,
-    ledger::{Applied, Ledger, Reject, SYNC_MAX, Source},
+    ledger::{Applied, Ledger, NO_RANK, Reject, SYNC_MAX, Source},
     proto::{self, RepFrame},
     reputation as rep,
 };
@@ -517,13 +517,14 @@ impl RepService {
                 },
                 Err(_) => no_root(),
             },
-            RepFrame::RepLease { root } => match need_root(&root) {
+            RepFrame::RepLease { root, rank } => match need_root(&root) {
                 Ok((r, d)) => {
-                    let l = self.lock().lease(&r, &d, now);
+                    let l = self.lock().lease_ranked(&r, &d, rank.unwrap_or(NO_RANK), now);
                     ok(RepFrame::RepLeaseOk {
                         mine: l.device == mhex::encode(&d),
                         device: l.device,
                         until: l.until,
+                        rank: Some(l.rank),
                     })
                 }
                 Err(_) => no_root(),
