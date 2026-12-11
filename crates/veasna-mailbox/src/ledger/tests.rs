@@ -487,3 +487,24 @@ fn newest_badge_certificate_decides() {
     assert!(l.submit(&fake, None, Source::Member, T0, None).is_err());
     assert_eq!(l.badges_of(&ph), 0);
 }
+
+#[test]
+fn device_vote_better_rank_takes_the_lease() {
+    let mut l = Ledger::default();
+    let a = [1u8; 32];
+    let (phone, desk, pin) = ([2u8; 32], [3u8; 32], [4u8; 32]);
+    let now = 1_765_000_000_000;
+    // A phone takes the free lease; an unranked (older) app never takes it over.
+    assert_eq!(l.lease_ranked(&a, &phone, 4, now).device, hx(&phone));
+    assert_eq!(l.lease(&a, &desk, now + 1).device, hx(&phone));
+    // A desktop ranks better and takes over; the phone can't take it back.
+    assert_eq!(l.lease_ranked(&a, &desk, 2, now + 2).device, hx(&desk));
+    assert_eq!(l.lease_ranked(&a, &phone, 4, now + 3).device, hx(&desk));
+    // A pinned device wins; the holder renewing keeps its new rank.
+    let p = l.lease_ranked(&a, &pin, 0, now + 4);
+    assert_eq!((p.device.as_str(), p.rank), (hx(&pin).as_str(), 0));
+    assert_eq!(l.lease_ranked(&a, &desk, 1, now + 5).device, hx(&pin));
+    // Unpinned, it renews at its real rank, and a better device takes over.
+    assert_eq!(l.lease_ranked(&a, &pin, 4, now + 6).rank, 4);
+    assert_eq!(l.lease_ranked(&a, &desk, 2, now + 7).device, hx(&desk));
+}

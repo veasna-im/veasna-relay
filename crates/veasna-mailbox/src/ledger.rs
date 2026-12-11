@@ -195,6 +195,17 @@ struct Lock {
 pub struct Lease {
     pub device: String,
     pub until: i64,
+    /// The holder's rank, lower is better (0 pinned, 1 always-on desktop or agent, 2 desktop,
+    /// 3 phone on Wi-Fi and charging, 4 other phone); [`NO_RANK`] for apps that send none.
+    #[serde(default = "no_rank")]
+    pub rank: u8,
+}
+
+/// The rank of a lease asked for without one (older apps): it never takes over a live lease.
+pub const NO_RANK: u8 = u8::MAX;
+
+fn no_rank() -> u8 {
+    NO_RANK
 }
 
 /// A person as the directory shows them.
@@ -1310,18 +1321,25 @@ impl Ledger {
     /// The device that runs an identity's background tasks: `device` takes the lease when it's
     /// free or its own; returns who holds it.
     pub fn lease(&mut self, root: &[u8; 32], device: &[u8; 32], now: i64) -> Lease {
+        self.lease_ranked(root, device, NO_RANK, now)
+    }
+
+    /// The device vote: a device takes the lease when it is free, when it already holds it
+    /// (renewing it with its current rank), or when it ranks better (lower) than the holder.
+    pub fn lease_ranked(&mut self, root: &[u8; 32], device: &[u8; 32], rank: u8, now: i64) -> Lease {
         let r = hx(root);
         let d = hx(device);
         let cur = self
             .leases
             .get(&r)
-            .filter(|l| l.until > now && l.device != d)
+            .filter(|l| l.until > now && l.device != d && l.rank <= rank)
             .cloned();
 
         cur.unwrap_or_else(|| {
             let l = Lease {
                 device: d,
                 until: now + rep::TASK_LEASE_MS,
+                rank,
             };
             self.leases.insert(r, l.clone());
             self.dirty = true;

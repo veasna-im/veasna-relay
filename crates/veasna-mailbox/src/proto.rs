@@ -316,11 +316,17 @@ pub enum RepFrame {
     RepLease {
         #[serde(default, skip_serializing_if = "String::is_empty")]
         root: String,
+        /// The device's rank in the device vote, lower is better (absent: never takes over).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rank: Option<u8>,
     },
     RepLeaseOk {
         device: String,
         until: i64,
         mine: bool,
+        /// The holder's rank (absent from older relays).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rank: Option<u8>,
     },
     /// Relay to relay: the ledger after `since`.
     RepSync {

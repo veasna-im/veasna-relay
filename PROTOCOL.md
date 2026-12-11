@@ -204,7 +204,7 @@ the first by default). Records travel as hex.
 | client → relay | `{"t":"rep_witness_queue"}` | Retired: always `{"t":"rep_witness_queue_ok","certs":[]}`. The owner's keys and Verified members confirm a name peer-to-peer, the first time they and the holder have both written in a chat, and the holder hands the `veasna-name-witness-v1` record in with `rep_submit` |
 | client → relay | `{"t":"rep_report","subject":"…","reason":"…"}` | Report a person to the owner's review queue (10 a day); `rep_ok` |
 | client → relay | `{"t":"rep_reports"}` | The review queue, for issuer keys only → `{"t":"rep_reports_ok","reports":[…]}` |
-| client → relay | `{"t":"rep_lease"}` | The registering device takes (or keeps) its identity's task lease for an hour → `{"t":"rep_lease_ok","device":"…","until":…,"mine":true}` |
+| client → relay | `{"t":"rep_lease","rank":2}` | The device vote: the registering device takes (or keeps) its identity's task lease for an hour → `{"t":"rep_lease_ok","device":"…","until":…,"mine":true,"rank":2}`. `rank` (optional, lower is better: 0 pinned, 1 always-on desktop or agent, 2 desktop, 3 phone on Wi-Fi and charging, 4 other phone) lets a better device take a live lease over; without it a device takes only a free lease. The holder renews with its current rank |
 | relay → relay | `{"t":"rep_sync","since":0,"max":500}` | The ledger after `since` → `{"t":"rep_sync_ok","items":[…],"next":…,"last":…}`. Only from relays in `[endpoint.reputation] relays` |
 
 **What a relay keeps and checks.** Every record is checked again on every relay. An endorsement
