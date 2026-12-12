@@ -289,6 +289,24 @@ fn write_private(path: &Path, text: &str) -> Result<()> {
     std::fs::write(path, text).with_context(|| format!("cannot create {}", path.display()))
 }
 
+/// The iroh relay URL for a relay written as apps see it: `https://host/relay` (the path the
+/// relay serves on) becomes `https://host/`, since iroh adds `/relay` itself when it dials. Other
+/// URLs are taken as they are.
+pub fn peer_relay_url(raw: &str) -> Option<RelayUrl> {
+    let t = raw.trim().trim_end_matches('/');
+    let base = match t.rsplit_once('/') {
+        Some((parent, last))
+            if last.eq_ignore_ascii_case("relay")
+                && parent.contains("://")
+                && parent.split("://").nth(1).is_some_and(|h| !h.is_empty()) =>
+        {
+            format!("{parent}/")
+        }
+        _ => t.to_string(),
+    };
+    base.parse().ok()
+}
+
 /// Starts the endpoint. `local_relay` is a URL of this relay the endpoint can reach (loopback);
 /// clients reach it through `cfg.public_url`, since a relay forwards by endpoint id whichever
 /// URL each side used.
