@@ -243,6 +243,32 @@ Senders that registered nothing keep the plain limits.
 7. sync only between listed relays
 8. the per-person limits above
 
+### Presence (`presence`)
+
+Offered with the mailbox (features include `"presence"`; ImCloud nokor #22, "Pathfinder 2").
+A sender asks **which devices of a person are online right now, and where**, then dials one of
+them through this relay. The relay never carries the message for it.
+
+| Direction | Frame | Meaning |
+|---|---|---|
+| client → relay | `{"t":"announce","mailbox":"…","caps":["stream"]}` | This device (the one that registered `mailbox` in this session) is online here while the session lasts. `caps` (optional, ≤ 8 short names): what it can do; `stream` = it passes mail on to the account's other online devices at once. `"hidden": true` withdraws it |
+| relay → client | `{"t":"announced","mailbox":"…","online":true,"ttl_ms":90000}` | Taken |
+| client → relay | `{"t":"lookup","mailbox":"…","at_ms":…,"pass_pub":"…","sig":"…"}` | Which devices of `mailbox` are online here. `sig` = Ed25519 with a **contact pass** seed over `"imcloud-presence-lookup-v1\0" ‖ mailbox tag (32) ‖ at_ms (8 BE)`. Not needed for a mailbox this session registered. `hops`: reserved (0) |
+| relay → client | `{"t":"seen","mailbox":"…","devices":[{"device":"…","endpoint":"…","last_seen_ms":…,"caps":["stream"]}]}` | Most recently heard first. `device`: the signing key of its certificate; `endpoint`: the iroh endpoint its session came from |
+
+Rules (defaults):
+
+- A device is online from its `announce` until **90 s** after its session's last frame (sessions
+  ping or `wait` every 25 s), and gone at once when the session ends or it sends `hidden`. Nothing
+  is written to disk: a restart forgets presence, and devices announce again.
+- A lookup is answered only for a mailbox registered in the asking session, or with a pass the
+  mailbox listed at registration, and an `at_ms` within 2 minutes of the relay's clock. A
+  stranger, a bad signature, an old time and an unknown mailbox all get the same empty `seen`.
+- **60 lookups a minute per asking endpoint and per pass**; more get `rate_limited`.
+- At most 16 devices per mailbox are kept (the newest).
+- A device that doesn't want to be seen doesn't announce. Clients that don't know presence are
+  never listed.
+
 ## Version 3: rendezvous slots (`rendezvous`)
 
 Offered with `[endpoint.rendezvous] enabled = true`. Two apps that share a short code meet here:
