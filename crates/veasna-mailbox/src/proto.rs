@@ -173,6 +173,9 @@ pub enum MailboxFrame {
         caps: Vec<String>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         hidden: bool,
+        /// `presence_mesh`: the relay URL this device's iroh endpoint is homed on now.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        home: String,
     },
     Announced {
         mailbox: String,
@@ -429,6 +432,7 @@ mod tests {
             mailbox: "ab".into(),
             caps: vec!["stream".into()],
             hidden: false,
+            home: String::new(),
         })
         .unwrap();
         assert_eq!(a, r#"{"t":"announce","mailbox":"ab","caps":["stream"]}"#);

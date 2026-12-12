@@ -254,6 +254,20 @@ pub struct EndpointSection {
     /// member directory (veasna-core PROTOCOL.md §2.7). Needs the mailbox.
     #[serde(default)]
     pub reputation: ReputationSection,
+    /// `[endpoint.presence]`: the presence mesh (nokor #36): relays that answer each other's
+    /// presence lookups. Needs the mailbox.
+    #[serde(default)]
+    pub presence: PresenceSection,
+}
+
+/// `[endpoint.presence]` — the presence mesh between relays (`presence_mesh`, PROTOCOL.md).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PresenceSection {
+    /// Relays that forward contacts' lookups to this one and take this one's:
+    /// `"<endpoint id>@<relay url>"`. This relay may be listed too (it is skipped).
+    #[serde(default)]
+    pub peers: Vec<String>,
 }
 
 /// `[endpoint.reputation]` — what a relay in the signed relay list keeps for reputation.
@@ -507,6 +521,7 @@ impl Default for EndpointSection {
             mailbox: MailboxSection::default(),
             rendezvous: RendezvousSection::default(),
             reputation: ReputationSection::default(),
+            presence: PresenceSection::default(),
         }
     }
 }
@@ -732,6 +747,19 @@ impl Config {
             && self.endpoint.rendezvous.slot_range().is_none()
         {
             bail!("endpoint.rendezvous.slots must be \"first-last\" within 0-999, e.g. \"0-449\"");
+        }
+        for p in &self.endpoint.presence.peers {
+            let ok = p.split_once('@').is_some_and(|(id, url)| {
+                id.len() == 64
+                    && id.bytes().all(|b| b.is_ascii_hexdigit())
+                    && url.parse::<iroh::RelayUrl>().is_ok()
+            });
+            if !ok {
+                bail!("endpoint.presence.peers: {p:?} must be \"<endpoint id>@<relay url>\"");
+            }
+        }
+        if !self.endpoint.presence.peers.is_empty() && !self.endpoint.mailbox.enabled {
+            bail!("[endpoint.presence] peers need [endpoint.mailbox] enabled");
         }
         let rep = &self.endpoint.reputation;
         if self.endpoint.enabled && rep.enabled {

@@ -462,7 +462,8 @@ async fn presence_is_shown_to_contacts_only() {
         bob.mailbox(&MailboxFrame::Announce {
             mailbox: "ab".repeat(32),
             caps: vec![],
-            hidden: false
+            hidden: false,
+            home: String::new(),
         })
         .await
         .is_err()
@@ -472,6 +473,7 @@ async fn presence_is_shown_to_contacts_only() {
             mailbox: tag.clone(),
             caps: vec!["stream".into()],
             hidden: false,
+            home: String::new(),
         })
         .await
         .unwrap();
@@ -548,6 +550,7 @@ async fn presence_is_shown_to_contacts_only() {
         mailbox: tag.clone(),
         caps: vec![],
         hidden: true,
+        home: String::new(),
     })
     .await
     .unwrap();
@@ -570,6 +573,7 @@ async fn presence_is_shown_to_contacts_only() {
         mailbox: tag.clone(),
         caps: vec![],
         hidden: false,
+        home: String::new(),
     })
     .await
     .unwrap();
@@ -608,4 +612,135 @@ async fn presence_is_shown_to_contacts_only() {
     }
     assert!(limited, "lookups are rate limited");
     relay.shutdown().await;
+}
+
+/// `presence_mesh` (nokor #36): Alice asks her own relay A where Bob is; Bob is online on relay B
+/// only. A forwards her signed lookup to its presence peer B and answers with Bob's device, naming
+/// B as the relay he is online at and his announced home relay.
+#[tokio::test]
+async fn presence_mesh_answers_for_a_device_on_another_relay() {
+    use veasna_mailbox::presence::sign_lookup;
+    let free_port = || {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    };
+    let (dir_a, dir_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (key_a, key_b) = (SecretKey::from_bytes(&[41; 32]), SecretKey::from_bytes(&[42; 32]));
+    std::fs::write(dir_a.path().join("endpoint.key"), hex::encode(&key_a.to_bytes())).unwrap();
+    std::fs::write(dir_b.path().join("endpoint.key"), hex::encode(&key_b.to_bytes())).unwrap();
+    let (port_a, port_b) = (free_port(), free_port());
+    let (url_a, url_b) = (
+        format!("http://127.0.0.1:{port_a}"),
+        format!("http://127.0.0.1:{port_b}"),
+    );
+    let mk = |dir: &std::path::Path, port: u16, url: &str, peer: String| {
+        let mut c = config(dir);
+        c.relay.http_bind = ([127, 0, 0, 1], port).into();
+        c.endpoint.public_url = Some(url.to_string());
+        c.endpoint.presence.peers = vec![peer];
+        c
+    };
+    let a = veasna_relay::start(&mk(
+        dir_a.path(),
+        port_a,
+        &url_a,
+        format!("{}@{url_b}", hex::encode(key_b.public().as_bytes())),
+    ))
+    .await
+    .unwrap();
+    let b = veasna_relay::start(&mk(
+        dir_b.path(),
+        port_b,
+        &url_b,
+        format!("{}@{url_a}", hex::encode(key_a.public().as_bytes())),
+    ))
+    .await
+    .unwrap();
+    let (ra, rb): (RelayUrl, RelayUrl) = (url_a.parse().unwrap(), url_b.parse().unwrap());
+    let relay_b_id = *b.endpoint().unwrap().endpoint.id().as_bytes();
+
+    // Bob (root 10) registers on B with a pass for Alice (root 20), and announces his home relay.
+    let pass_seed = derive_pass_seed(&[10; 32], &veasna_mailbox::ed::public(&[20; 32]));
+    let (_bob_ep, mut bob) = session(&b, &rb, 2).await;
+    let cert = sign_device_cert(
+        &[10; 32],
+        &veasna_mailbox::ed::public(&[11; 32]),
+        &[0; 32],
+        1,
+        0,
+        0,
+    );
+    let challenge = bob.challenge().unwrap();
+    let r = bob
+        .mailbox(&MailboxFrame::Register {
+            cert: hex::encode(&cert),
+            sig: sign_register(&[11; 32], &relay_b_id, &challenge),
+            passes: Some(vec![hex::encode(&pass_public(&pass_seed))]),
+            visitor: false,
+            pq_key: String::new(),
+            pq_sig: String::new(),
+        })
+        .await
+        .unwrap();
+    let MailboxFrame::Registered { mailbox: tag, .. } = r else {
+        panic!("{r:?}")
+    };
+    let tag_b: [u8; 32] = hex::decode_array(&tag).unwrap();
+    bob.mailbox(&MailboxFrame::Announce {
+        mailbox: tag.clone(),
+        caps: vec!["stream".into()],
+        hidden: false,
+        home: format!("{url_b}/relay"),
+    })
+    .await
+    .unwrap();
+
+    // Alice asks relay A, which never saw Bob.
+    let (_alice_ep, mut alice) = session(&a, &ra, 2).await;
+    let Frame::Welcome { features, .. } = &alice.welcome else {
+        panic!()
+    };
+    assert!(features.iter().any(|f| f == "presence_mesh"), "{features:?}");
+    let at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let t0 = std::time::Instant::now();
+    let r = alice
+        .mailbox(&MailboxFrame::Lookup {
+            mailbox: tag.clone(),
+            at_ms: at,
+            pass_pub: hex::encode(&pass_public(&pass_seed)),
+            sig: hex::encode(&sign_lookup(&pass_seed, &tag_b, at)),
+            hops: 0,
+        })
+        .await
+        .unwrap();
+    let MailboxFrame::Seen { devices, .. } = r else {
+        panic!("{r:?}")
+    };
+    assert_eq!(devices.len(), 1, "{devices:?}");
+    assert_eq!(devices[0].relay, url_b, "online at B");
+    assert_eq!(devices[0].home, format!("{url_b}/relay"));
+    assert!(t0.elapsed() < Duration::from_secs(10));
+
+    // A stranger's pass gets nothing through the mesh either.
+    let stranger = [99u8; 32];
+    let r = alice
+        .mailbox(&MailboxFrame::Lookup {
+            mailbox: tag.clone(),
+            at_ms: at,
+            pass_pub: hex::encode(&pass_public(&stranger)),
+            sig: hex::encode(&sign_lookup(&stranger, &tag_b, at)),
+            hops: 0,
+        })
+        .await
+        .unwrap();
+    assert!(
+        matches!(&r, MailboxFrame::Seen { devices, .. } if devices.is_empty()),
+        "{r:?}"
+    );
 }

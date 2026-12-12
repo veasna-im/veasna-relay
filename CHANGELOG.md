@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+- Presence mesh (`presence_mesh`, ImCloud nokor #36, #37): with `[endpoint.presence] peers`, a relay forwards a contact's presence `lookup` (`hops: 1`, same signature) to its peers within 1.5 s and merges the answers. Devices carry `relay` (where they are online) and `home` (their iroh home relay, from the new optional `announce` field `home`). Peer sessions stay open; forwarded lookups from listed peers skip the per-endpoint budget. PROTOCOL.md also specifies two-relay hints for apps.
+
 ### Added
 - **Presence** (feature `presence`, ImCloud nokor #22): a device that registered its mailbox may
   `announce` itself, and is then listed as online while its session lasts (90 s after its last

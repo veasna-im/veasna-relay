@@ -46,6 +46,25 @@ pub struct SeenDevice {
     /// What the device said it can do (e.g. `stream`: it passes mail on to its own devices).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub caps: Vec<String>,
+    /// `presence_mesh`: the relay URL the device's iroh endpoint is homed on, as it announced
+    /// (empty: not said). Dial it through this relay.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub home: String,
+    /// `presence_mesh`: the relay that has the device online (filled in answers, never stored).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub relay: String,
+}
+
+/// Longest `home` URL kept.
+pub const MAX_HOME_LEN: usize = 200;
+
+/// Keeps a plain `http(s)://` URL of at most [`MAX_HOME_LEN`] bytes, else empty.
+pub fn clean_home(home: &str) -> String {
+    let h = home.trim();
+    let ok = h.len() <= MAX_HOME_LEN
+        && (h.starts_with("https://") || h.starts_with("http://"))
+        && !h.chars().any(|c| c.is_whitespace() || c.is_control());
+    if ok { h.to_string() } else { String::new() }
 }
 
 #[derive(Debug, Clone)]
@@ -104,12 +123,14 @@ impl Presence {
     }
 
     /// A device of `tag` (registered in session `session`) says it is online here.
+    #[allow(clippy::too_many_arguments)]
     pub fn announce(
         &mut self,
         tag: &str,
         device: &[u8; 32],
         endpoint: &[u8; 32],
         caps: &[String],
+        home: &str,
         session: u64,
         now: i64,
     ) {
@@ -123,6 +144,8 @@ impl Presence {
                 endpoint: hex::encode(endpoint),
                 last_seen_ms: now,
                 caps: clean_caps(caps),
+                home: clean_home(home),
+                relay: String::new(),
             },
             session,
         });
@@ -216,12 +239,19 @@ mod tests {
             &[1; 32],
             &[2; 32],
             &["stream".into(), "BAD CAP".into()],
+            "https://n0.example/relay",
             7,
             1_000,
         );
-        p.announce(&tag, &[3; 32], &[4; 32], &[], 8, 2_000);
+        p.announce(&tag, &[3; 32], &[4; 32], &[], "", 8, 2_000);
         let s = p.seen(&tag, 3_000);
         assert_eq!(s.len(), 2);
+        assert_eq!(
+            s.iter().find(|d| d.device == hex::encode(&[1; 32])).unwrap().home,
+            "https://n0.example/relay"
+        );
+        assert_eq!(clean_home("ftp://x"), "");
+        assert_eq!(clean_home(&format!("https://{}", "a".repeat(300))), "");
         assert_eq!(s[0].device, hex::encode(&[3; 32]), "newest first");
         assert_eq!(s[1].caps, vec!["stream".to_string()]);
         // Session 7 keeps talking, session 8 goes quiet.
@@ -244,8 +274,8 @@ mod tests {
     fn announcing_again_replaces_and_withdraw_hides() {
         let mut p = Presence::new();
         let tag = "cd".repeat(32);
-        p.announce(&tag, &[1; 32], &[2; 32], &[], 1, 10);
-        p.announce(&tag, &[1; 32], &[9; 32], &[], 2, 20);
+        p.announce(&tag, &[1; 32], &[2; 32], &[], "", 1, 10);
+        p.announce(&tag, &[1; 32], &[9; 32], &[], "", 2, 20);
         let s = p.seen(&tag, 30);
         assert_eq!(s.len(), 1);
         assert_eq!(s[0].endpoint, hex::encode(&[9; 32]));
@@ -276,7 +306,7 @@ mod tests {
         let mut p = Presence::new();
         let tag = "ef".repeat(32);
         for i in 0..(MAX_DEVICES as u8 + 4) {
-            p.announce(&tag, &[i; 32], &[i; 32], &[], i as u64, i as i64);
+            p.announce(&tag, &[i; 32], &[i; 32], &[], "", i as u64, i as i64);
         }
         let s = p.seen(&tag, 100);
         assert_eq!(s.len(), MAX_DEVICES);

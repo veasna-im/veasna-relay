@@ -74,6 +74,12 @@ http_bind = "[::]:80"
 # searches_per_minute = 30
 # ops_per_second = 500
 
+# Presence mesh (`presence_mesh`): relays that answer each other's presence lookups, so an app asks
+# one relay where a contact is online anywhere in the mesh. Needs the mailbox. Only lookups travel
+# between relays, never mail.
+# [endpoint.presence]
+# peers = []               # "<endpoint id>@<relay url>" of the other relays, e.g. the signed list's relays
+
 # Rendezvous slots (protocol version 3): two apps sharing a short pairing code meet here.
 # Give each relay its own range of slot numbers (0-999) and list it in the signed relay list.
 # [endpoint.rendezvous]
