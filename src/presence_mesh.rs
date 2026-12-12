@@ -180,15 +180,27 @@ impl PresenceMesh {
                 (p.url_text.clone(), devices)
             });
         }
+        let t0 = std::time::Instant::now();
         let mut out = Vec::new();
+        let mut answered = 0usize;
         while let Some(r) = tasks.join_next().await {
             if let Ok((url, devices)) = r {
+                answered += 1;
+                tracing::debug!(mailbox = %&mailbox[..8.min(mailbox.len())], peer = %url, online = devices.len(), "presence lookup forwarded");
                 out.extend(devices.into_iter().map(|mut d| {
                     d.relay = url.clone();
                     d
                 }));
             }
         }
+        tracing::debug!(
+            mailbox = %&mailbox[..8.min(mailbox.len())],
+            peers = self.peers.len(),
+            answered,
+            online = out.len(),
+            ms = t0.elapsed().as_millis() as u64,
+            "presence lookup through the mesh"
+        );
         out
     }
 
