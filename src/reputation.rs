@@ -566,7 +566,7 @@ impl RepService {
     async fn pull(&self, client: &Endpoint, peer: &str) -> Result<usize> {
         let (id, url) = peer.split_once('@').ok_or_else(|| anyhow!("bad peer {peer}"))?;
         let key = mhex::decode_array::<32>(id).ok_or_else(|| anyhow!("bad peer id"))?;
-        let url: RelayUrl = url.parse().context("bad peer url")?;
+        let url: RelayUrl = crate::endpoint::peer_relay_url(url).ok_or_else(|| anyhow!("bad peer url"))?;
         let target = EndpointAddr {
             id: PublicKey::from_bytes(&key)?,
             addrs: [TransportAddr::Relay(url)].into(),
@@ -632,7 +632,10 @@ impl RepService {
         tasks.push(tokio::spawn(async move {
             let map = RelayMap::empty();
             for p in &peers {
-                if let Some(u) = p.split_once('@').and_then(|(_, u)| u.parse::<RelayUrl>().ok()) {
+                if let Some(u) = p
+                    .split_once('@')
+                    .and_then(|(_, u)| crate::endpoint::peer_relay_url(u))
+                {
                     map.insert(u.clone(), Arc::new(iroh_relay::RelayConfig::new(u, None)));
                 }
             }

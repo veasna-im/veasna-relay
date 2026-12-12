@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+- Fix: relays dialled their presence and reputation peers at `…/relay/relay` (iroh adds `/relay` to the URL itself), so peers written as `https://host/relay` never connected. Peer URLs now drop a final `/relay`.
+
 - Presence mesh: debug log lines for lookups forwarded to and received from peer relays (`RUST_LOG=veasna_relay=debug`).
 
 - Presence mesh (`presence_mesh`, ImCloud nokor #36, #37): with `[endpoint.presence] peers`, a relay forwards a contact's presence `lookup` (`hops: 1`, same signature) to its peers within 1.5 s and merges the answers. Devices carry `relay` (where they are online) and `home` (their iroh home relay, from the new optional `announce` field `home`). Peer sessions stay open; forwarded lookups from listed peers skip the per-endpoint budget. PROTOCOL.md also specifies two-relay hints for apps.

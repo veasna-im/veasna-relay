@@ -62,7 +62,7 @@ impl PresenceMesh {
                 Some(Peer {
                     id: PublicKey::from_bytes(&key).ok()?,
                     id_hex,
-                    url: url.trim().parse().ok()?,
+                    url: crate::endpoint::peer_relay_url(url)?,
                     url_text: url.trim().to_string(),
                     session: Mutex::new(None),
                 })
@@ -263,6 +263,35 @@ mod tests {
         assert_eq!(m.len(), 2);
         assert_eq!((m[0].device.as_str(), m[0].relay.as_str()), ("b", "n0"));
         assert_eq!((m[1].device.as_str(), m[1].relay.as_str()), ("a", "n1"));
+    }
+
+    #[test]
+    fn peer_urls_drop_the_relay_path_iroh_adds_itself() {
+        use crate::endpoint::peer_relay_url;
+        assert_eq!(
+            peer_relay_url("https://n1.example.com/relay")
+                .unwrap()
+                .to_string(),
+            "https://n1.example.com/"
+        );
+        assert_eq!(
+            peer_relay_url("https://n1.example.com/relay/")
+                .unwrap()
+                .to_string(),
+            "https://n1.example.com/"
+        );
+        assert_eq!(
+            peer_relay_url("https://n1.example.com/").unwrap().to_string(),
+            "https://n1.example.com/"
+        );
+        assert_eq!(
+            peer_relay_url("http://127.0.0.1:3340").unwrap().to_string(),
+            "http://127.0.0.1:3340/"
+        );
+        assert_eq!(
+            peer_relay_url("https://x.example/a/relay").unwrap().to_string(),
+            "https://x.example/a/"
+        );
     }
 
     #[test]
