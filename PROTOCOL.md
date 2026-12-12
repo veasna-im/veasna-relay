@@ -269,6 +269,65 @@ Rules (defaults):
 - A device that doesn't want to be seen doesn't announce. Clients that don't know presence are
   never listed.
 
+### Presence mesh (`presence_mesh`)
+
+Offered with presence when the relay has presence peers (`[endpoint.presence] peers`; features
+include `"presence_mesh"`; ImCloud nokor #36, #37). It lets an app ask **one** relay, usually its
+own home relay, where a contact's devices are online **anywhere in the mesh**, and tells it the
+relay each device is really reachable through. Relays still never pass messages to each other:
+only answers to lookups.
+
+**Frames (additions to the presence frames above; older relays and apps ignore them):**
+
+| Direction | Frame | Meaning |
+|---|---|---|
+| client → relay | `{"t":"announce","mailbox":"…","caps":["stream"],"home":"https://n0.example/relay"}` | `home` (optional, ≤ 200 bytes, `http(s)://`): the relay URL the device's iroh endpoint is homed on now. A device keeps one mailbox session per relay it uses and announces on each; `home` says which relay to dial it through, whichever relay is asked. Announce again when the home relay changes |
+| client → relay | `{"t":"lookup","mailbox":"…","at_ms":…,"pass_pub":"…","sig":"…"}` | Unchanged, `hops` absent or 0. A mesh relay answers from its own table **and** asks its presence peers |
+| relay → relay | the same `lookup` frame with `"hops":1` | Forwarded unchanged (same `at_ms`, `pass_pub`, `sig`) to every presence peer, in parallel, over the relay's own ALPN as a client session. A frame with `hops` ≥ 1 is answered from the local table only and never forwarded again |
+| relay → client | `{"t":"seen","mailbox":"…","devices":[{"device":"…","endpoint":"…","last_seen_ms":…,"caps":["stream"],"home":"…","relay":"…"}]}` | Merged answer: one entry per `device`, the most recently heard. `relay`: the URL of the relay that has the device online (the answering relay fills its own public URL for local entries and the peer's URL for forwarded ones). `home`: as announced (empty when the device didn't say). Dial a device through `home` when present, else through `relay` |
+
+**Authorisation is unchanged.** The signature is made with the **contact pass** seed over
+`"imcloud-presence-lookup-v1\0" ‖ mailbox tag (32) ‖ at_ms (8 BE)`. Each relay checks it against
+the passes the mailbox listed **at that relay**. A relay that doesn't hold the mailbox, or gets a
+bad signature, answers that part empty, as before. So a forwarding relay learns nothing new: it
+can't read or prove anything more than it could before, and peers see only lookups the asker
+signed. A lookup a session makes for its own mailbox (`own`, no pass) is answered locally and
+**not** forwarded. An app asks its own relays for its own devices.
+
+**Rules (defaults):**
+
+- `peers`: `"<endpoint id>@<relay url>"`, like the reputation peers. Only these relays take
+  forwarded lookups from each other. A forwarded lookup from a listed peer doesn't count against
+  that peer's per-endpoint budget. The per-pass budget (60 a minute) still applies on every relay.
+- A forwarding relay waits for its peers for at most **1.5 s**, then answers with what it has. A
+  peer that is down is skipped, with no error to the client.
+- Peer sessions are kept open (pinged every 25 s), so a forwarded lookup costs one round trip
+  between relays.
+- Errors are as before: `rate_limited` (the asker's budget), otherwise an empty `seen`.
+
+**What apps do (ImCloud protocol 96 and Veasna Messenger):**
+
+1. Ask presence on the **own home relay first** when its caps list `presence_mesh`. It answers for
+   the whole mesh. Fall back to the contact's listed relays (at most 2) when it doesn't, or when
+   the answer is empty and the contact's relays aren't in the mesh.
+2. Dial a device through its `home`, else its `relay`. Add both as path hints. iroh tries every
+   known path at once, so a stale hint costs nothing.
+3. Announce `home` on every relay session, and announce again when the endpoint's home relay
+   changes, for example when a relay goes down and iroh moves to another.
+
+**Hints with two relays.** Hints that name where a device can be reached carry an optional list
+beside the single `relay`, which stays for older apps:
+
+- JSON hints (the direct-P2P hello's `hint`, own-device `net_hint`): `{"relay":"<home>",
+  "relays":["<home>","<second>"],"addrs":[…]}`. `relays` holds at most 2 URLs, the home relay
+  first, then the second relay the device keeps a mailbox session on and announces at. Readers
+  take `relays` when present, else `relay`.
+- Contact cards: a new TLV tag in the card's `ext` block, **0x03 device relays**: `device_key 32 |
+  n u8 (≤ 2) | (relay_len u8 | relay URL)*`. Tag 0x02 (one relay plus LAN addresses) is unchanged,
+  and older readers skip tags they don't know.
+- pkarr (iroh's DNS record) still publishes the **home relay only**, as iroh does. The second
+  relay reaches apps through hints and presence answers.
+
 ## Version 3: rendezvous slots (`rendezvous`)
 
 Offered with `[endpoint.rendezvous] enabled = true`. Two apps that share a short code meet here:
