@@ -1115,6 +1115,9 @@ async fn serve_session(
                         if hops == 0 && !is_own {
                             mb.lookup_mesh(local, &m, at_ms, &pass_pub, &sig).await
                         } else {
+                            if hops > 0 {
+                                tracing::debug!(mailbox = %&m[..8.min(m.len())], from = %&sender[..8.min(sender.len())], "presence lookup from a peer relay");
+                            }
                             local
                         }
                     }
