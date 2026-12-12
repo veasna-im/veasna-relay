@@ -28,7 +28,7 @@ use tokio::{
     task::JoinHandle,
 };
 use veasna_mailbox::{
-    Mailboxes, PutOutcome, Refusal, hex as mhex,
+    Mailboxes, Presence, PutOutcome, Refusal, hex as mhex,
     proto::{self, MailItem, MailboxFrame, PutItem},
     stamp::SeedSigner,
 };
@@ -91,6 +91,7 @@ pub fn features(mailbox: bool, assist: bool, rendezvous: bool) -> Vec<String> {
     if mailbox {
         f.push("mailbox".into());
         f.push("intro".into());
+        f.push("presence".into());
         if assist {
             f.push("assist".into());
         }
@@ -362,6 +363,9 @@ pub async fn spawn(
                 if let Some(r) = &rdv {
                     r.session_ended(id);
                 }
+                if let Some(m) = &mb {
+                    m.session_ended(id);
+                }
                 conn.close(0u32.into(), b"bye");
             });
         }
@@ -404,6 +408,8 @@ fn now_ms() -> i64 {
 /// The secured mailbox of this relay (`veasna-mailbox`), shared by all sessions.
 pub struct MailboxService {
     store: Mutex<Mailboxes>,
+    /// Who is online here (nokor #22), in memory only.
+    presence: Mutex<Presence>,
     /// Woken whenever mail is accepted, so waiting owners get it at once.
     new_mail: Notify,
     signer: SeedSigner,
@@ -429,6 +435,7 @@ impl MailboxService {
         );
         MailboxService {
             store: Mutex::new(store),
+            presence: Mutex::new(Presence::new()),
             new_mail: Notify::new(),
             signer: SeedSigner(key.to_bytes()),
             relay_id: *key.public().as_bytes(),
@@ -446,6 +453,73 @@ impl MailboxService {
         self.store.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    fn presence(&self) -> std::sync::MutexGuard<'_, Presence> {
+        self.presence.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Mailboxes with a device online here now.
+    pub fn online_mailboxes(&self) -> usize {
+        self.presence().online_mailboxes()
+    }
+
+    /// A session ended: its devices are no longer online here.
+    pub fn session_ended(&self, session: u64) {
+        self.presence().withdraw_session(session);
+    }
+
+    /// Answers a presence lookup. `own`: the mailbox was registered in this session (no pass
+    /// needed). Contacts sign with their pass; a stranger, a bad signature or an unknown mailbox
+    /// all get the same empty answer.
+    fn lookup(
+        &self,
+        mailbox: &str,
+        at_ms: i64,
+        pass_pub: &str,
+        sig: &str,
+        own: bool,
+        asker: &str,
+    ) -> serde_json::Value {
+        let now = now_ms();
+        let tag = mailbox.trim().to_lowercase();
+        let empty = || {
+            serde_json::to_value(MailboxFrame::Seen {
+                mailbox: tag.clone(),
+                devices: Vec::new(),
+            })
+            .unwrap_or_default()
+        };
+        if !self.presence().allow(&format!("ep:{asker}"), now) {
+            return err("rate_limited", "too many lookups; try again in a minute");
+        }
+        if !own {
+            let pass = pass_pub.trim().to_lowercase();
+            if !self.presence().allow(&format!("pass:{pass}"), now) {
+                return err("rate_limited", "too many lookups; try again in a minute");
+            }
+            let (Some(tag_b), Some(pk), Some(sig)) = (
+                mhex::decode_array::<32>(&tag),
+                mhex::decode_array::<32>(&pass),
+                mhex::decode_array::<64>(sig.trim()),
+            ) else {
+                return empty();
+            };
+            if (now - at_ms).abs() > veasna_mailbox::presence::LOOKUP_SKEW_MS
+                || !veasna_mailbox::presence::verify_lookup(&pk, &tag_b, at_ms, &sig)
+                || !self
+                    .lock()
+                    .mailbox(&tag)
+                    .is_some_and(|b| b.passes.contains(&pass))
+            {
+                return empty();
+            }
+        }
+        serde_json::to_value(MailboxFrame::Seen {
+            devices: self.presence().seen(&tag, now),
+            mailbox: tag,
+        })
+        .unwrap_or_default()
+    }
+
     /// Mailboxes and envelopes held.
     pub fn counts(&self) -> (usize, usize) {
         let s = self.lock();
@@ -454,6 +528,7 @@ impl MailboxService {
 
     fn prune_and_save(&self) {
         self.lock().prune(now_ms());
+        self.presence().prune(now_ms());
         self.save();
     }
 
@@ -743,6 +818,10 @@ async fn serve_session(
     let challenge: [u8; 32] = SecretKey::generate().to_bytes();
     let mut version = 1u32;
     let mut own: HashSet<String> = HashSet::new();
+    // The device that registered each of `own` (presence announces it).
+    let mut own_dev: std::collections::HashMap<String, [u8; 32]> = std::collections::HashMap::new();
+    let mut announced = false;
+    let endpoint_id: [u8; 32] = *conn.remote_id().as_bytes();
     let mut rs = RepSession {
         peer: sender.clone(),
         ip: ctx.client_ip,
@@ -769,6 +848,10 @@ async fn serve_session(
                 None => return Ok(()),
             },
         };
+        // Presence (nokor #22): a session that announced is alive while it talks.
+        if announced && let Some(mb) = mailbox {
+            mb.presence().touch(ctx.id, now_ms());
+        }
         let reply: serde_json::Value = match serde_json::from_value::<Frame>(v.clone()) {
             Ok(Frame::Hello { v: asked }) => {
                 let top = top_version(mailbox.is_some(), ctx.rendezvous.is_some()).min(VERSION);
@@ -841,6 +924,11 @@ async fn serve_session(
                         Ok(r) => {
                             if let MailboxFrame::Registered { mailbox, root, .. } = &r {
                                 own.insert(mailbox.clone());
+                                if let Some(c) = mhex::decode(&cert)
+                                    .and_then(|raw| veasna_mailbox::verify_device_cert(&raw, now_ms()))
+                                {
+                                    own_dev.insert(mailbox.clone(), c.device_sign_pub);
+                                }
                                 if let (Some(rp), Some(root)) =
                                     (ctx.reputation, mhex::decode_array::<32>(root))
                                 {
@@ -916,6 +1004,40 @@ async fn serve_session(
                     }
                     MailboxFrame::Fetch { .. } | MailboxFrame::Wait { .. } => {
                         err("forbidden", "register this mailbox in this session first")
+                    }
+                    MailboxFrame::Announce {
+                        mailbox: m,
+                        caps,
+                        hidden,
+                    } => {
+                        let m = m.trim().to_lowercase();
+                        match own_dev.get(&m) {
+                            Some(dev) => {
+                                let now = now_ms();
+                                if hidden {
+                                    mb.presence().withdraw(&m, dev);
+                                } else {
+                                    mb.presence().announce(&m, dev, &endpoint_id, &caps, ctx.id, now);
+                                    announced = true;
+                                }
+                                serde_json::to_value(MailboxFrame::Announced {
+                                    mailbox: m,
+                                    online: !hidden,
+                                    ttl_ms: veasna_mailbox::presence::PRESENCE_TTL_MS,
+                                })?
+                            }
+                            None => err("forbidden", "register this mailbox in this session first"),
+                        }
+                    }
+                    MailboxFrame::Lookup {
+                        mailbox: m,
+                        at_ms,
+                        pass_pub,
+                        sig,
+                        hops: _,
+                    } => {
+                        let is_own = own.contains(&m.trim().to_lowercase());
+                        mb.lookup(&m, at_ms, &pass_pub, &sig, is_own, &sender)
                     }
                     MailboxFrame::Stamps { ids } => {
                         let stamps = mb.lock().stamps(&ids);

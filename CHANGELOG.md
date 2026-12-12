@@ -7,6 +7,13 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- **Presence** (feature `presence`, ImCloud nokor #22): a device that registered its mailbox may
+  `announce` itself, and is then listed as online while its session lasts (90 s after its last
+  frame, gone at once when the session ends or it hides). `lookup` tells the mailbox's own
+  sessions and its contacts (signed with a contact pass the mailbox lists) which devices are
+  online and their endpoints, so a sender dials one device straight away. Strangers get an empty
+  answer. 60 lookups a minute per endpoint and per pass. In memory only. New frames `announce`,
+  `announced`, `lookup`, `seen`; the crate gains `presence`.
 - **Reputation** (feature `reputation`, `[endpoint.reputation]`, veasna-core PROTOCOL.md §2.7,
   ImCloud Issue #444): the relays of the signed list keep a ledger of endorsements, owner grants
   and flags, `@@username` certificates and witnesses, directory profiles, reports and identity

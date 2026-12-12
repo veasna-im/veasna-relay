@@ -413,3 +413,199 @@ async fn intro_tickets_over_a_session() {
     };
     assert_eq!(open.len(), 2);
 }
+
+/// nokor #22: a device announces itself, its contact (with a pass the mailbox lists) sees it
+/// online, a stranger and a wrong signature see nothing, and the device is gone once its session
+/// ends or it hides.
+#[tokio::test(flavor = "multi_thread")]
+async fn presence_is_shown_to_contacts_only() {
+    use veasna_mailbox::presence::sign_lookup;
+    let dir = tempfile::tempdir().unwrap();
+    let relay = veasna_relay::start(&config(dir.path())).await.unwrap();
+    let url: RelayUrl = format!("http://{}", relay.http_addr().unwrap()).parse().unwrap();
+    let relay_id = *relay.endpoint().unwrap().endpoint.id().as_bytes();
+
+    // Bob (root 10) lists a pass for Alice (root 20).
+    let alice_root = veasna_mailbox::ed::public(&[20; 32]);
+    let pass_seed = derive_pass_seed(&[10; 32], &alice_root);
+    let (bob_ep, mut bob) = session(&relay, &url, 2).await;
+    let Frame::Welcome { features, .. } = &bob.welcome else {
+        panic!()
+    };
+    assert!(features.iter().any(|f| f == "presence"));
+    let bob_cert = sign_device_cert(
+        &[10; 32],
+        &veasna_mailbox::ed::public(&[11; 32]),
+        &[0; 32],
+        1,
+        0,
+        0,
+    );
+    let challenge = bob.challenge().unwrap();
+    let r = bob
+        .mailbox(&MailboxFrame::Register {
+            cert: hex::encode(&bob_cert),
+            sig: sign_register(&[11; 32], &relay_id, &challenge),
+            passes: Some(vec![hex::encode(&pass_public(&pass_seed))]),
+            visitor: false,
+            pq_key: String::new(),
+            pq_sig: String::new(),
+        })
+        .await
+        .unwrap();
+    let MailboxFrame::Registered { mailbox: tag, .. } = r else {
+        panic!("{r:?}")
+    };
+    let tag_b: [u8; 32] = hex::decode_array(&tag).unwrap();
+    // Announcing needs the mailbox registered in this session.
+    assert!(
+        bob.mailbox(&MailboxFrame::Announce {
+            mailbox: "ab".repeat(32),
+            caps: vec![],
+            hidden: false
+        })
+        .await
+        .is_err()
+    );
+    let r = bob
+        .mailbox(&MailboxFrame::Announce {
+            mailbox: tag.clone(),
+            caps: vec!["stream".into()],
+            hidden: false,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(r, MailboxFrame::Announced { online: true, .. }), "{r:?}");
+
+    let lookup = |pass_pub: String, sig: String, at_ms: i64| MailboxFrame::Lookup {
+        mailbox: tag.clone(),
+        at_ms,
+        pass_pub,
+        sig,
+        hops: 0,
+    };
+    let now = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64
+    };
+
+    // Alice, with her pass: Bob's device is online, at the endpoint of his session.
+    let (_ca, mut alice) = session(&relay, &url, 2).await;
+    let at = now();
+    let sig = hex::encode(&sign_lookup(&pass_seed, &tag_b, at));
+    let r = alice
+        .mailbox(&lookup(hex::encode(&pass_public(&pass_seed)), sig.clone(), at))
+        .await
+        .unwrap();
+    let MailboxFrame::Seen { devices, .. } = r else {
+        panic!("{r:?}")
+    };
+    assert_eq!(devices.len(), 1);
+    assert_eq!(
+        devices[0].device,
+        hex::encode(&veasna_mailbox::ed::public(&[11; 32]))
+    );
+    assert_eq!(devices[0].endpoint, hex::encode(bob_ep.id().as_bytes()));
+    assert_eq!(devices[0].caps, vec!["stream".to_string()]);
+
+    // A stranger's pass, a bad signature or an old time: nothing, as for an unknown mailbox.
+    let stranger = [99u8; 32];
+    let at = now();
+    for f in [
+        lookup(
+            hex::encode(&pass_public(&stranger)),
+            hex::encode(&sign_lookup(&stranger, &tag_b, at)),
+            at,
+        ),
+        lookup(hex::encode(&pass_public(&pass_seed)), "00".repeat(64), at),
+        lookup(
+            hex::encode(&pass_public(&pass_seed)),
+            hex::encode(&sign_lookup(&pass_seed, &tag_b, at - 600_000)),
+            at - 600_000,
+        ),
+        lookup(String::new(), String::new(), at),
+    ] {
+        let r = alice.mailbox(&f).await.unwrap();
+        assert!(
+            matches!(&r, MailboxFrame::Seen { devices, .. } if devices.is_empty()),
+            "{r:?}"
+        );
+    }
+    // Bob's own session may look up his own mailbox without a pass.
+    let r = bob
+        .mailbox(&lookup(String::new(), String::new(), 0))
+        .await
+        .unwrap();
+    assert!(
+        matches!(&r, MailboxFrame::Seen { devices, .. } if devices.len() == 1),
+        "{r:?}"
+    );
+
+    // Hiding withdraws at once.
+    bob.mailbox(&MailboxFrame::Announce {
+        mailbox: tag.clone(),
+        caps: vec![],
+        hidden: true,
+    })
+    .await
+    .unwrap();
+    let at = now();
+    let r = alice
+        .mailbox(&lookup(
+            hex::encode(&pass_public(&pass_seed)),
+            hex::encode(&sign_lookup(&pass_seed, &tag_b, at)),
+            at,
+        ))
+        .await
+        .unwrap();
+    assert!(
+        matches!(&r, MailboxFrame::Seen { devices, .. } if devices.is_empty()),
+        "{r:?}"
+    );
+
+    // Announced again, then the session ends: gone.
+    bob.mailbox(&MailboxFrame::Announce {
+        mailbox: tag.clone(),
+        caps: vec![],
+        hidden: false,
+    })
+    .await
+    .unwrap();
+    bob.conn.close(0u32.into(), b"bye");
+    drop(bob);
+    let mut gone = false;
+    for _ in 0..50 {
+        let at = now();
+        let r = alice
+            .mailbox(&lookup(
+                hex::encode(&pass_public(&pass_seed)),
+                hex::encode(&sign_lookup(&pass_seed, &tag_b, at)),
+                at,
+            ))
+            .await
+            .unwrap();
+        if matches!(&r, MailboxFrame::Seen { devices, .. } if devices.is_empty()) {
+            gone = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(gone, "the device is gone once its session ends");
+
+    // Lookups are limited per asking endpoint.
+    let mut limited = false;
+    for _ in 0..80 {
+        let r = alice
+            .request(&serde_json::to_value(lookup(String::new(), String::new(), 0)).unwrap())
+            .await
+            .unwrap();
+        if r["t"] == "error" && r["code"] == "rate_limited" {
+            limited = true;
+            break;
+        }
+    }
+    assert!(limited, "lookups are rate limited");
+    relay.shutdown().await;
+}

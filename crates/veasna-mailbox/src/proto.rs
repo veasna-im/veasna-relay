@@ -7,6 +7,7 @@ use crate::{
     hex,
     intro::{IntroRelease, IntroTicket, MailIntro},
     pass::MailPass,
+    presence::SeenDevice,
     stamp::TransitStamp,
     store::OpenTicket,
 };
@@ -163,6 +164,45 @@ pub enum MailboxFrame {
     IntroDoneOk {
         cleared: usize,
     },
+    /// Presence (`presence` feature, nokor #22): a device of `mailbox` (registered in this
+    /// session) is online here while this session lasts; `caps` says what it can do (`stream`).
+    /// `hidden: true` withdraws it.
+    Announce {
+        mailbox: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        caps: Vec<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        hidden: bool,
+    },
+    Announced {
+        mailbox: String,
+        online: bool,
+        ttl_ms: i64,
+    },
+    /// Which devices of `mailbox` are online here. Answered for a mailbox this session registered,
+    /// or with a contact pass the mailbox lists: `sig` = [`crate::presence::sign_lookup`] over
+    /// the tag and `at_ms` (within 2 minutes of the relay's clock). Anything else gets an empty
+    /// list, so strangers can't tell whether the mailbox exists. `hops`: reserved for relays
+    /// asking each other (always 0 today).
+    Lookup {
+        mailbox: String,
+        #[serde(default)]
+        at_ms: i64,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        pass_pub: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        sig: String,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        hops: u8,
+    },
+    Seen {
+        mailbox: String,
+        devices: Vec<SeenDevice>,
+    },
+}
+
+fn is_zero(v: &u8) -> bool {
+    *v == 0
 }
 
 /// Signature-free proof of work: `SHA-256(POW_DOMAIN ‖ session challenge ‖ nonce)` must start
@@ -374,5 +414,23 @@ mod tests {
                 wait_ms: 5
             }
         );
+        let l: MailboxFrame = serde_json::from_str(r#"{"t":"lookup","mailbox":"ab"}"#).unwrap();
+        assert_eq!(
+            l,
+            MailboxFrame::Lookup {
+                mailbox: "ab".into(),
+                at_ms: 0,
+                pass_pub: String::new(),
+                sig: String::new(),
+                hops: 0
+            }
+        );
+        let a = serde_json::to_string(&MailboxFrame::Announce {
+            mailbox: "ab".into(),
+            caps: vec!["stream".into()],
+            hidden: false,
+        })
+        .unwrap();
+        assert_eq!(a, r#"{"t":"announce","mailbox":"ab","caps":["stream"]}"#);
     }
 }
