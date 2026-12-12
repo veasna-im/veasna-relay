@@ -10,6 +10,7 @@ pub mod endpoint;
 pub mod files;
 pub mod front;
 pub mod health;
+pub mod presence_mesh;
 pub mod reload;
 pub mod rendezvous;
 pub mod reputation;

@@ -215,6 +215,9 @@ impl EndpointHandle {
         if self.reputation.is_some() {
             f.push("reputation".into());
         }
+        if self.mailbox.as_ref().is_some_and(|m| m.mesh.is_some()) {
+            f.push("presence_mesh".into());
+        }
         f
     }
 
@@ -297,7 +300,12 @@ pub async fn spawn(
     let key = load_or_create_key(&cfg.secret_key_file)?;
     access.allow_own(key.public());
     let mailbox = if cfg.mailbox.enabled {
-        Some(Arc::new(MailboxService::open(&cfg.mailbox, &key)))
+        Some(Arc::new(MailboxService::open_with(
+            &cfg.mailbox,
+            &key,
+            cfg.public_url.as_deref().unwrap_or_default(),
+            &cfg.presence.peers,
+        )))
     } else {
         None
     };
@@ -307,10 +315,13 @@ pub async fn spawn(
         .then(|| Arc::new(Rendezvous::new(&cfg.rendezvous)));
     let reputation = (mailbox.is_some() && cfg.reputation.enabled)
         .then(|| Arc::new(RepService::open(&cfg.reputation, &key)));
-    let rep_tasks = reputation
+    let mut rep_tasks = reputation
         .as_ref()
         .map(|r| r.spawn(key.clone()))
         .unwrap_or_default();
+    if let Some(mesh) = mailbox.as_ref().and_then(|m| m.mesh.clone()) {
+        rep_tasks.push(mesh.spawn());
+    }
     let map = RelayMap::empty();
     map.insert(
         local_relay.clone(),
@@ -416,11 +427,27 @@ pub struct MailboxService {
     relay_id: [u8; 32],
     pub assist: bool,
     state_file: PathBuf,
+    /// This relay's public URL (answers name it as `relay` for devices online here).
+    public_url: String,
+    /// The presence mesh (`[endpoint.presence] peers`), when another relay is listed.
+    pub mesh: Option<Arc<crate::presence_mesh::PresenceMesh>>,
+    /// The mesh peers' endpoint ids: their forwarded lookups skip the per-endpoint budget.
+    mesh_peers: HashSet<String>,
 }
 
 impl MailboxService {
     /// Opens the store from its snapshot (or empty). Stamps are signed with the endpoint's key.
     pub fn open(cfg: &crate::config::MailboxSection, key: &SecretKey) -> Self {
+        Self::open_with(cfg, key, "", &[])
+    }
+
+    /// [`Self::open`] with this relay's public URL and its presence peers (`presence_mesh`).
+    pub fn open_with(
+        cfg: &crate::config::MailboxSection,
+        key: &SecretKey,
+        public_url: &str,
+        presence_peers: &[String],
+    ) -> Self {
         let limits = cfg.limits();
         let mut store = std::fs::read(&cfg.state_file)
             .ok()
@@ -433,6 +460,7 @@ impl MailboxService {
             assist = cfg.assist,
             "mailbox on"
         );
+        let mesh = crate::presence_mesh::PresenceMesh::new(presence_peers, key);
         MailboxService {
             store: Mutex::new(store),
             presence: Mutex::new(Presence::new()),
@@ -441,6 +469,9 @@ impl MailboxService {
             relay_id: *key.public().as_bytes(),
             assist: cfg.assist,
             state_file: cfg.state_file.clone(),
+            public_url: public_url.to_string(),
+            mesh_peers: mesh.as_ref().map(|m| m.peer_ids()).unwrap_or_default(),
+            mesh,
         }
     }
 
@@ -488,7 +519,9 @@ impl MailboxService {
             })
             .unwrap_or_default()
         };
-        if !self.presence().allow(&format!("ep:{asker}"), now) {
+        if !self.mesh_peers.contains(&asker.to_lowercase())
+            && !self.presence().allow(&format!("ep:{asker}"), now)
+        {
             return err("rate_limited", "too many lookups; try again in a minute");
         }
         if !own {
@@ -513,11 +546,47 @@ impl MailboxService {
                 return empty();
             }
         }
+        let mut devices = self.presence().seen(&tag, now);
+        if self.mesh.is_some() {
+            for d in &mut devices {
+                d.relay = self.public_url.clone();
+            }
+        }
         serde_json::to_value(MailboxFrame::Seen {
-            devices: self.presence().seen(&tag, now),
+            devices,
             mailbox: tag,
         })
         .unwrap_or_default()
+    }
+
+    /// `presence_mesh`: a contact's lookup answered here is also asked of the presence peers
+    /// (`hops: 1`), and the answers merged. Own lookups and forwarded ones stay local.
+    async fn lookup_mesh(
+        &self,
+        local: serde_json::Value,
+        mailbox: &str,
+        at_ms: i64,
+        pass_pub: &str,
+        sig: &str,
+    ) -> serde_json::Value {
+        let Some(mesh) = self.mesh.clone() else {
+            return local;
+        };
+        let Ok(MailboxFrame::Seen {
+            mailbox: tag,
+            devices,
+        }) = serde_json::from_value::<MailboxFrame>(local.clone())
+        else {
+            return local;
+        };
+        let mut all = devices;
+        all.extend(mesh.lookup(&tag, at_ms, pass_pub, sig).await);
+        let _ = mailbox;
+        serde_json::to_value(MailboxFrame::Seen {
+            mailbox: tag,
+            devices: crate::presence_mesh::merge(all),
+        })
+        .unwrap_or(local)
     }
 
     /// Mailboxes and envelopes held.
@@ -864,6 +933,9 @@ async fn serve_session(
                 if ctx.reputation.is_some() && version >= proto::MAILBOX_VERSION {
                     f.push("reputation".into());
                 }
+                if mailbox.is_some_and(|m| m.mesh.is_some()) && version >= proto::MAILBOX_VERSION {
+                    f.push("presence_mesh".into());
+                }
                 serde_json::to_value(Frame::Welcome {
                     v: version,
                     features: f,
@@ -1009,6 +1081,7 @@ async fn serve_session(
                         mailbox: m,
                         caps,
                         hidden,
+                        home,
                     } => {
                         let m = m.trim().to_lowercase();
                         match own_dev.get(&m) {
@@ -1017,7 +1090,8 @@ async fn serve_session(
                                 if hidden {
                                     mb.presence().withdraw(&m, dev);
                                 } else {
-                                    mb.presence().announce(&m, dev, &endpoint_id, &caps, ctx.id, now);
+                                    mb.presence()
+                                        .announce(&m, dev, &endpoint_id, &caps, &home, ctx.id, now);
                                     announced = true;
                                 }
                                 serde_json::to_value(MailboxFrame::Announced {
@@ -1034,10 +1108,15 @@ async fn serve_session(
                         at_ms,
                         pass_pub,
                         sig,
-                        hops: _,
+                        hops,
                     } => {
                         let is_own = own.contains(&m.trim().to_lowercase());
-                        mb.lookup(&m, at_ms, &pass_pub, &sig, is_own, &sender)
+                        let local = mb.lookup(&m, at_ms, &pass_pub, &sig, is_own, &sender);
+                        if hops == 0 && !is_own {
+                            mb.lookup_mesh(local, &m, at_ms, &pass_pub, &sig).await
+                        } else {
+                            local
+                        }
                     }
                     MailboxFrame::Stamps { ids } => {
                         let stamps = mb.lock().stamps(&ids);
