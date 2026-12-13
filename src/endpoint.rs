@@ -1159,6 +1159,11 @@ async fn serve_session(
                     ) {
                         Ok(r) => {
                             if let MailboxFrame::Registered { mailbox, root, .. } = &r {
+                                tracing::debug!(
+                                    mailbox = %&mailbox[..8.min(mailbox.len())],
+                                    from = %&sender[..8.min(sender.len())],
+                                    "mailbox registered"
+                                );
                                 own.insert(mailbox.clone());
                                 if let Some(c) = mhex::decode(&cert)
                                     .and_then(|raw| veasna_mailbox::verify_device_cert(&raw, now_ms()))
@@ -1187,7 +1192,10 @@ async fn serve_session(
                             }
                             serde_json::to_value(r)?
                         }
-                        Err(m) => err("refused", m),
+                        Err(m) => {
+                            tracing::debug!(from = %&sender[..8.min(sender.len())], "mailbox registration refused: {m}");
+                            err("refused", m)
+                        }
                     },
                     MailboxFrame::Put {
                         envelopes,
@@ -1218,7 +1226,20 @@ async fn serve_session(
                         since_seq,
                         ack,
                     } if own.contains(&m.trim().to_lowercase()) => match mb.fetch(&m, since_seq, &ack) {
-                        Ok(f) => serde_json::to_value(f)?,
+                        Ok(f) => {
+                            if let MailboxFrame::Mail { items, next_seq, .. } = &f {
+                                tracing::debug!(
+                                    mailbox = %&m[..8.min(m.len())],
+                                    from = %&sender[..8.min(sender.len())],
+                                    since_seq,
+                                    acks = ack.len(),
+                                    items = items.len(),
+                                    next_seq,
+                                    "mailbox fetch"
+                                );
+                            }
+                            serde_json::to_value(f)?
+                        }
                         Err(e) => err("refused", e),
                     },
                     MailboxFrame::Wait {
@@ -1237,6 +1258,14 @@ async fn serve_session(
                                 Err(e) => break err("refused", e),
                             };
                             let has = matches!(&f, MailboxFrame::Mail { items, .. } if !items.is_empty());
+                            if has {
+                                tracing::debug!(
+                                    mailbox = %&m[..8.min(m.len())],
+                                    from = %&sender[..8.min(sender.len())],
+                                    since_seq,
+                                    "mailbox wait answered with mail"
+                                );
+                            }
                             if has || tokio::time::Instant::now() >= deadline {
                                 break serde_json::to_value(f)?;
                             }
