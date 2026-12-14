@@ -441,7 +441,14 @@ mod tests {
 
     #[test]
     fn a_reconnecting_endpoint_is_named_once_a_minute() {
-        let acc = RelayAccess::new(AccessMode::Open, Arc::new(EndpointList::default()), ConnectionCaps { max_total: 0, max_per_endpoint: 1 });
+        let acc = RelayAccess::new(
+            AccessMode::Open,
+            Arc::new(EndpointList::default()),
+            ConnectionCaps {
+                max_total: 0,
+                max_per_endpoint: 1,
+            },
+        );
         let a = SecretKey::generate().public();
         assert_eq!(acc.note_refused(a), Some(1), "first refusal is logged");
         assert_eq!(acc.note_refused(a), None);
