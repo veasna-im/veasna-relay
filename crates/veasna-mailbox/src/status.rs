@@ -220,6 +220,8 @@ struct BeatEntry {
     at_ms: i64,
     /// When the relay took the beat; it counts until `until_ms`.
     taken_ms: i64,
+    /// When this device's current state began (the first beat of it in a row).
+    since_ms: i64,
     until_ms: i64,
     /// The forwarder's endpoint (hex), empty when the device sent it itself.
     via: String,
@@ -268,6 +270,12 @@ impl Beats {
         if b.state != BeatState::Offline && !self.allow(&format!("dev:{dev}"), BEATS_PER_MINUTE, now) {
             return BeatResult::Ignored;
         }
+        let since_ms = self
+            .by_tag
+            .get(&tag)
+            .and_then(|m| m.get(&dev))
+            .filter(|e| e.state == b.state && e.until_ms > now)
+            .map_or(now, |e| e.since_ms);
         let until_ms = match b.state {
             BeatState::Active => now + ACTIVE_TTL_MS,
             BeatState::Away => now + AWAY_TTL_MS,
@@ -280,6 +288,7 @@ impl Beats {
                 seq: b.seq,
                 at_ms: b.at_ms,
                 taken_ms: now,
+                since_ms,
                 until_ms,
                 via: via.trim().to_lowercase(),
             },
@@ -287,9 +296,9 @@ impl Beats {
         BeatResult::Ok
     }
 
-    /// The best live beat state of a mailbox, and when it was last active or away.
-    /// `(state, last_seen_ms)`: `Online`/`Away` while a beat counts, else `Offline` with the
-    /// time of the last beat that said active or away (0 when none).
+    /// The best live beat state of a mailbox, and when it was last seen in use.
+    /// `(state, last_seen_ms)`: `Online` (last seen now) or `Away` (last seen when its devices
+    /// went away) while a beat counts, else `Offline` with when it was last active (0: never).
     pub fn state(&self, tag: &str, now: i64) -> (PersonState, i64) {
         let Some(m) = self.by_tag.get(&tag.trim().to_lowercase()) else {
             return (PersonState::Offline, 0);
@@ -306,14 +315,14 @@ impl Beats {
             if s.rank() > best.rank() {
                 best = s;
             }
-            let seen = match e.state {
-                BeatState::Active | BeatState::Away => e.until_ms.min(now).max(e.taken_ms),
-                BeatState::Offline => e.taken_ms,
+            let seen = match (e.state, live) {
+                (BeatState::Active, true) => now,
+                (BeatState::Active, false) => e.until_ms,
+                // In use until it went away.
+                (BeatState::Away, _) => e.since_ms,
+                (BeatState::Offline, _) => e.taken_ms,
             };
             last = last.max(seen);
-        }
-        if best != PersonState::Offline {
-            last = now;
         }
         (best, last)
     }
@@ -470,16 +479,20 @@ mod tests {
         assert_eq!(s.state(&tag_hex, now + ACTIVE_TTL_MS + 1).0, PersonState::Offline);
         let (_, last) = s.state(&tag_hex, now + ACTIVE_TTL_MS + 1);
         assert_eq!(last, now + ACTIVE_TTL_MS);
+        // Away: last seen is when it went away, kept over refreshes.
         let t2 = now + 70_000;
         assert_eq!(
             s.apply(&sign_beat(&seed(1), &tag, BeatState::Away, 2, t2), "", t2),
             BeatResult::Ok
         );
-        assert_eq!(s.state(&tag_hex, t2 + 20 * 60_000).0, PersonState::Away);
-        assert_eq!(s.state(&tag_hex, t2 + AWAY_TTL_MS + 1).0, PersonState::Offline);
-        let t3 = t2 + 70_000;
+        assert_eq!(s.state(&tag_hex, t2 + 20 * 60_000), (PersonState::Away, t2));
+        let t2b = t2 + 15 * 60_000;
+        s.apply(&sign_beat(&seed(1), &tag, BeatState::Away, 3, t2b), "", t2b);
+        assert_eq!(s.state(&tag_hex, t2b + 1), (PersonState::Away, t2));
+        assert_eq!(s.state(&tag_hex, t2b + AWAY_TTL_MS + 1).0, PersonState::Offline);
+        let t3 = t2b + 70_000;
         assert_eq!(
-            s.apply(&sign_beat(&seed(1), &tag, BeatState::Offline, 3, t3), "", t3),
+            s.apply(&sign_beat(&seed(1), &tag, BeatState::Offline, 4, t3), "", t3),
             BeatResult::Ok
         );
         assert_eq!(s.state(&tag_hex, t3 + 1), (PersonState::Offline, t3));

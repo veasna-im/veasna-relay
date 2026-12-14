@@ -756,11 +756,10 @@ impl MailboxService {
         };
         let (beat_state, beat_last) = self.beats().state(&tag, now);
         if session_state == PersonState::Away && beat_state != PersonState::Online {
-            self.lock().note_online(&tag, now);
             return StatusAnswer {
                 mailbox: tag,
                 state: PersonState::Away,
-                last_seen_ms: now,
+                last_seen_ms: beat_last.max(last_online.min(beat_last.max(1))),
             };
         }
         let session_online = session_state == PersonState::Online;
