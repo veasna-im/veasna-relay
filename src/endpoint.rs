@@ -733,8 +733,37 @@ impl MailboxService {
         if !allowed {
             return hidden;
         }
-        let session_online = !self.presence().seen(&tag, now).is_empty();
+        // A device holding a session counts as online, unless its own latest beat says it is
+        // away (an idle desktop keeps its session) or went offline.
+        let session_state = {
+            let seen = self.presence().seen(&tag, now);
+            let beats = self.beats();
+            seen.iter()
+                .map(|d| match beats.device_state(&tag, &d.device, now) {
+                    Some(veasna_mailbox::status::BeatState::Away) => PersonState::Away,
+                    Some(veasna_mailbox::status::BeatState::Offline) => PersonState::Offline,
+                    _ => PersonState::Online,
+                })
+                .fold(PersonState::Offline, |a, b| {
+                    let r = |s: PersonState| match s {
+                        PersonState::Online => 3,
+                        PersonState::Away => 2,
+                        PersonState::Offline => 1,
+                        PersonState::Recently => 0,
+                    };
+                    if r(b) > r(a) { b } else { a }
+                })
+        };
         let (beat_state, beat_last) = self.beats().state(&tag, now);
+        if session_state == PersonState::Away && beat_state != PersonState::Online {
+            self.lock().note_online(&tag, now);
+            return StatusAnswer {
+                mailbox: tag,
+                state: PersonState::Away,
+                last_seen_ms: now,
+            };
+        }
+        let session_online = session_state == PersonState::Online;
         if session_online {
             self.lock().note_online(&tag, now);
             return StatusAnswer {

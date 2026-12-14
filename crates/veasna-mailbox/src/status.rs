@@ -318,6 +318,20 @@ impl Beats {
         (best, last)
     }
 
+    /// What a device's latest beat says, while it counts (`Offline` for an offline beat newer than
+    /// the device's session; `None` when it has no live beat).
+    pub fn device_state(&self, tag: &str, device: &str, now: i64) -> Option<BeatState> {
+        let e = self
+            .by_tag
+            .get(&tag.trim().to_lowercase())?
+            .get(&device.trim().to_lowercase())?;
+        match e.state {
+            BeatState::Offline if now - e.taken_ms < AWAY_TTL_MS => Some(BeatState::Offline),
+            BeatState::Offline => None,
+            s => (e.until_ms > now).then_some(s),
+        }
+    }
+
     /// Devices of a mailbox whose live beat came through a forwarder (`via`), for routing: such
     /// a device is not reachable through this relay.
     pub fn via_forwarder(&self, tag: &str, now: i64) -> Vec<(String, String)> {

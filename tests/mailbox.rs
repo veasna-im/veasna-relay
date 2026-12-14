@@ -929,6 +929,7 @@ async fn beats_and_status_follow_visibility() {
         PersonState::Recently
     );
     // Its own session still sees it.
+    // (An away beat from a device that also holds a session makes it away; checked below.)
     let own = StatusAsk {
         mailbox: tag.clone(),
         ..stranger.clone()
@@ -988,4 +989,74 @@ async fn beat_flood_gets_blocked() {
         }
     }
     assert!(blocked, "a flooding sender is blocked");
+}
+
+/// An idle desktop keeps its session (online for routing) but beats `away`: status says away.
+#[tokio::test]
+async fn away_beat_wins_over_a_held_session() {
+    use veasna_mailbox::status::{BeatState, PersonState, StatusAsk, sign_beat};
+    let dir = tempfile::tempdir().unwrap();
+    let relay = veasna_relay::start(&config(dir.path())).await.unwrap();
+    let url: RelayUrl = format!("http://{}", relay.http_addr().unwrap()).parse().unwrap();
+    let relay_id = *relay.endpoint().unwrap().endpoint.id().as_bytes();
+    let (_ep, mut desk) = session(&relay, &url, 2).await;
+    let cert = sign_device_cert(
+        &[10; 32],
+        &veasna_mailbox::ed::public(&[11; 32]),
+        &[0; 32],
+        1,
+        0,
+        0,
+    );
+    let r = desk
+        .mailbox(&MailboxFrame::Register {
+            cert: hex::encode(&cert),
+            sig: sign_register(&[11; 32], &relay_id, &desk.challenge().unwrap()),
+            passes: Some(vec![]),
+            visitor: false,
+            pq_key: String::new(),
+            pq_sig: String::new(),
+            visibility: "public".into(),
+        })
+        .await
+        .unwrap();
+    let MailboxFrame::Registered { mailbox: tag, .. } = r else {
+        panic!("{r:?}")
+    };
+    let tag_b: [u8; 32] = hex::decode_array(&tag).unwrap();
+    desk.mailbox(&MailboxFrame::Announce {
+        mailbox: tag.clone(),
+        caps: vec![],
+        hidden: false,
+        home: String::new(),
+    })
+    .await
+    .unwrap();
+    let ask = MailboxFrame::Status {
+        items: vec![StatusAsk {
+            mailbox: tag.clone(),
+            at_ms: 0,
+            pass_pub: String::new(),
+            sig: String::new(),
+        }],
+        hops: 0,
+    };
+    let (_o, mut other) = session(&relay, &url, 2).await;
+    let state = |f: MailboxFrame| match f {
+        MailboxFrame::StatusList { items } => items[0].state,
+        o => panic!("{o:?}"),
+    };
+    assert_eq!(state(other.mailbox(&ask).await.unwrap()), PersonState::Online);
+    desk.mailbox(&MailboxFrame::Beat {
+        beat: sign_beat(&[11; 32], &tag_b, BeatState::Away, 1, now_ms()),
+    })
+    .await
+    .unwrap();
+    assert_eq!(state(other.mailbox(&ask).await.unwrap()), PersonState::Away);
+    desk.mailbox(&MailboxFrame::Beat {
+        beat: sign_beat(&[11; 32], &tag_b, BeatState::Active, 2, now_ms()),
+    })
+    .await
+    .unwrap();
+    assert_eq!(state(other.mailbox(&ask).await.unwrap()), PersonState::Online);
 }
