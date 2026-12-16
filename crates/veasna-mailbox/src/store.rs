@@ -778,10 +778,7 @@ impl Mailboxes {
             .and_then(|p| p.valid_for(&id))
             .map(|pk| hex::encode(&pk))
             .filter(|pk| b.passes.contains(pk));
-        let hlc_ms = envelope
-            .get("hlc_ms")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0);
+        let hlc_ms = envelope.get("hlc_ms").and_then(|v| v.as_i64()).unwrap_or(0);
         // Slotted contact-pass mail (nokor #242 Part B): keyed by `(mailbox, pass_pub, slot)`.
         // Only a valid listed contact pass may name a slot, so strangers cannot spoof or overwrite
         // another sender's slot. When a newer (or equal-HLC) envelope arrives for the same slot,
