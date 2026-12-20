@@ -575,11 +575,21 @@ mod tests {
         let v0 = pack(&alice, "cats", 1, &[webp(512, 512, 3)]);
         assert_eq!(put(&s, &alice, &v0, &[alice.root])["code"], "stale");
         assert_eq!(
-            put(&s, &alice, &pack(&alice, "dogs", 1, std::slice::from_ref(&f)), &[alice.root])["t"],
+            put(
+                &s,
+                &alice,
+                &pack(&alice, "dogs", 1, std::slice::from_ref(&f)),
+                &[alice.root]
+            )["t"],
             "stk_put_ok"
         );
         assert_eq!(
-            put(&s, &alice, &pack(&alice, "owls", 1, std::slice::from_ref(&f)), &[alice.root])["code"],
+            put(
+                &s,
+                &alice,
+                &pack(&alice, "owls", 1, std::slice::from_ref(&f)),
+                &[alice.root]
+            )["code"],
             "quota"
         );
 
