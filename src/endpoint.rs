@@ -352,12 +352,14 @@ pub async fn spawn(
     let key = load_or_create_key(&cfg.secret_key_file)?;
     access.allow_own(key.public());
     let mailbox = if cfg.mailbox.enabled {
-        Some(Arc::new(MailboxService::open_with(
+        let mut m = MailboxService::open_with(
             &cfg.mailbox,
             &key,
             cfg.public_url.as_deref().unwrap_or_default(),
             &cfg.presence.peers,
-        )))
+        );
+        m.trace = crate::trace::Trace::open(&cfg.trace, &hex(key.public().as_bytes()));
+        Some(Arc::new(m))
     } else {
         None
     };
@@ -518,7 +520,7 @@ pub async fn spawn(
     })
 }
 
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
@@ -544,6 +546,8 @@ pub struct MailboxService {
     mesh_peers: HashSet<String>,
     /// Counters since start, for admins' stats.
     pub counters: MailCounters,
+    /// `[endpoint.trace]`, when on.
+    trace: Option<crate::trace::Trace>,
     /// Online status without sessions (`presence_beat`, nokor #155), in memory only.
     beats: Mutex<veasna_mailbox::status::Beats>,
     /// Escalating blocks for senders that flood beats or status questions.
@@ -635,6 +639,7 @@ impl MailboxService {
             mesh_peers: mesh.as_ref().map(|m| m.peer_ids()).unwrap_or_default(),
             mesh,
             counters: MailCounters::default(),
+            trace: None,
             beats: Mutex::new(Default::default()),
             penalty: Mutex::new(Default::default()),
             status_cache: Mutex::new(std::collections::HashMap::new()),
@@ -1188,6 +1193,9 @@ impl MailboxService {
                         }
                     }
                 };
+                if let Some(t) = &self.trace {
+                    t.put(&item.id, sender, &item.reason);
+                }
                 out.push(item);
             }
         }
@@ -1206,6 +1214,7 @@ impl MailboxService {
         since_seq: u64,
         ack: &[String],
         stamp: bool,
+        reader: &str,
     ) -> std::result::Result<MailboxFrame, &'static str> {
         let signer: Option<&dyn veasna_mailbox::StampSigner> = if stamp { Some(&self.signer) } else { None };
         let now = now_ms();
@@ -1227,7 +1236,12 @@ impl MailboxService {
                 envelope: m.envelope,
                 stamps: m.stamps,
             })
-            .collect();
+            .collect::<Vec<_>>();
+        if let Some(t) = &self.trace {
+            t.mail("acked", ack.iter().map(String::as_str), reader);
+            let ids = items.iter().filter_map(|i| i.envelope.get("id")?.as_str());
+            t.mail("fetch", ids, reader);
+        }
         Ok(MailboxFrame::Mail {
             mailbox: mailbox.trim().to_lowercase(),
             items,
@@ -1684,7 +1698,13 @@ async fn serve_session(
                     } if own.contains(&m.trim().to_lowercase())
                         || delegated.contains(&m.trim().to_lowercase()) =>
                     {
-                        match mb.fetch(&m, since_seq, &ack, own.contains(&m.trim().to_lowercase())) {
+                        match mb.fetch(
+                            &m,
+                            since_seq,
+                            &ack,
+                            own.contains(&m.trim().to_lowercase()),
+                            &sender,
+                        ) {
                             Ok(f) => serde_json::to_value(f)?,
                             Err(e) => err("refused", e),
                         }
@@ -1703,7 +1723,7 @@ async fn serve_session(
                             let woke = mb.new_mail.notified();
                             tokio::pin!(woke);
                             woke.as_mut().enable();
-                            let f = match mb.fetch(&m, since_seq, &[], stamp) {
+                            let f = match mb.fetch(&m, since_seq, &[], stamp, &sender) {
                                 Ok(f) => f,
                                 Err(e) => break err("refused", e),
                             };
@@ -1758,6 +1778,9 @@ async fn serve_session(
                                 woke.as_mut().enable();
                                 let ready = mb.ready(&items);
                                 if !ready.is_empty() || tokio::time::Instant::now() >= deadline {
+                                    if let Some(t) = mb.trace.as_ref().filter(|_| !ready.is_empty()) {
+                                        t.watch_wake(&sender, ready.len());
+                                    }
                                     break serde_json::to_value(MailboxFrame::Ready { mailboxes: ready })?;
                                 }
                                 let _ = tokio::time::timeout_at(deadline, woke).await;

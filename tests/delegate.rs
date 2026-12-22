@@ -144,7 +144,12 @@ async fn put(alice: &mut KeepAlive, b: &Bob, id: u8) {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_agent_watches_and_fetches_a_delegated_mailbox() {
     let dir = tempfile::tempdir().unwrap();
-    let relay = veasna_relay::start(&config(dir.path())).await.unwrap();
+    let relay = {
+        let mut cfg = config(dir.path());
+        cfg.endpoint.trace.enabled = true;
+        cfg.endpoint.trace.dir = dir.path().join("trace");
+        veasna_relay::start(&cfg).await.unwrap()
+    };
     let url: RelayUrl = format!("http://{}", relay.http_addr().unwrap()).parse().unwrap();
     let relay_id = *relay.endpoint().unwrap().endpoint.id().as_bytes();
     let b = bob();
@@ -322,6 +327,26 @@ async fn an_agent_watches_and_fetches_a_delegated_mailbox() {
         panic!("{r:?}")
     };
     assert_eq!(items[0].reason, "duplicate", "{items:?}");
+    trace_tells_the_whole_way(&dir.path().join("trace/trace.log")).await;
+}
+
+/// `[endpoint.trace]`: the steps above, in order, and nothing of the envelope but its id.
+async fn trace_tells_the_whole_way(file: &std::path::Path) {
+    let mut text = String::new();
+    for _ in 0..50 {
+        text = std::fs::read_to_string(file).unwrap_or_default();
+        if text.contains("refused") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let lines: Vec<serde_json::Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let steps: Vec<_> = lines.iter().map(|l| l["ev"].as_str().unwrap()).collect();
+    assert!(steps.contains(&"watch_wake"), "{text}");
+    let mail: Vec<_> = steps.into_iter().filter(|e| *e != "watch_wake").collect();
+    assert_eq!(mail, ["put", "fetch", "acked", "refused"], "{text}");
+    assert_eq!(lines.last().unwrap()["err"], "duplicate");
+    assert!(!text.contains(&bob().tag), "{text}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
