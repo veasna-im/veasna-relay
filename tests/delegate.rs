@@ -19,7 +19,7 @@ use veasna_mailbox::{
 };
 use veasna_relay::{
     AccessMode, Config,
-    endpoint::{ALPN, KeepAlive},
+    endpoint::{ALPN, Frame, KeepAlive},
 };
 
 async fn client(key: SecretKey, relay: &RelayUrl) -> Endpoint {
@@ -55,6 +55,15 @@ async fn session(
     url: &RelayUrl,
     key: SecretKey,
 ) -> (Endpoint, KeepAlive) {
+    session_traced(relay, url, key, false).await
+}
+
+async fn session_traced(
+    relay: &veasna_relay::RunningRelay,
+    url: &RelayUrl,
+    key: SecretKey,
+    trace: bool,
+) -> (Endpoint, KeepAlive) {
     let own = relay.endpoint().unwrap();
     tokio::time::timeout(Duration::from_secs(10), own.endpoint.online())
         .await
@@ -68,7 +77,9 @@ async fn session(
         .await
         .unwrap()
         .unwrap();
-    let s = KeepAlive::open_v(conn, 2).await.unwrap();
+    let s = KeepAlive::open_hello(conn, Frame::Hello { v: 2, trace })
+        .await
+        .unwrap();
     (c, s)
 }
 
@@ -169,7 +180,7 @@ async fn an_agent_watches_and_fetches_a_delegated_mailbox() {
 
     let agent_key = SecretKey::generate();
     let agent_id = *agent_key.public().as_bytes();
-    let (_a, mut agent) = session(&relay, &url, agent_key).await;
+    let (_a, mut agent) = session_traced(&relay, &url, agent_key.clone(), true).await;
     let now = now_ms();
     let token = sign_delegation(&[11; 32], &relay_id, &b.tag_b, &agent_id, now, now + 86_400_000);
 
@@ -327,15 +338,18 @@ async fn an_agent_watches_and_fetches_a_delegated_mailbox() {
         panic!("{r:?}")
     };
     assert_eq!(items[0].reason, "duplicate", "{items:?}");
-    trace_tells_the_whole_way(&dir.path().join("trace/trace.log")).await;
+    // A sender that takes part is written down.
+    let (_c, mut carol) = session_traced(&relay, &url, SecretKey::generate(), true).await;
+    put(&mut carol, &b, 2).await;
+    trace_tells_the_whole_way(&dir.path().join("trace/trace.log"), &["fetch", "acked", "put"]).await;
 }
 
 /// `[endpoint.trace]`: the steps above, in order, and nothing of the envelope but its id.
-async fn trace_tells_the_whole_way(file: &std::path::Path) {
+async fn trace_tells_the_whole_way(file: &std::path::Path, want: &[&str]) {
     let mut text = String::new();
     for _ in 0..50 {
         text = std::fs::read_to_string(file).unwrap_or_default();
-        if text.contains("refused") {
+        if text.contains(want[want.len() - 1]) {
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -343,9 +357,9 @@ async fn trace_tells_the_whole_way(file: &std::path::Path) {
     let lines: Vec<serde_json::Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
     let steps: Vec<_> = lines.iter().map(|l| l["ev"].as_str().unwrap()).collect();
     assert!(steps.contains(&"watch_wake"), "{text}");
+    // Alice never asked to be traced, so her `put` and her refused copy are not there.
     let mail: Vec<_> = steps.into_iter().filter(|e| *e != "watch_wake").collect();
-    assert_eq!(mail, ["put", "fetch", "acked", "refused"], "{text}");
-    assert_eq!(lines.last().unwrap()["err"], "duplicate");
+    assert_eq!(mail, want, "{text}");
     assert!(!text.contains(&bob().tag), "{text}");
 }
 

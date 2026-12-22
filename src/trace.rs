@@ -2,7 +2,8 @@
 //! during a test period. **Off by default**, and never on after [`END_MS`].
 //!
 //! One JSON line per event in `trace.log` (mode 0600), rotated to `trace.log.1`: the envelope id,
-//! what happened, when, and the first 8 hex digits of the endpoint that asked. Never an
+//! what happened, when, and the first 8 hex digits of the endpoint that asked, **only for sessions
+//! whose client asked for it** (`hello` with `trace: true`); everyone else's are never written. Never an
 //! envelope's content, a mailbox, a contact pass or an address. Nothing is sent anywhere and
 //! clients can't see or ask for it: whoever runs the relay reads the files on the host.
 //!
