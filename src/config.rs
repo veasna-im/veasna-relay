@@ -854,6 +854,21 @@ pub struct LimitsSection {
     /// Size of the endpoint-key cache.
     #[serde(default = "default_key_cache")]
     pub key_cache_capacity: usize,
+    /// Maximum accepted front connections per source IP per 10 s before TLS (0 = off).
+    #[serde(default)]
+    pub handshake_per_ip_per_10s: u32,
+    /// Maximum accepted front connections per `/24` (IPv4) or `/48` (IPv6) per 10 s before TLS (0 = off).
+    #[serde(default)]
+    pub handshake_per_subnet_per_10s: u32,
+    /// Maximum concurrent in-flight TLS handshakes on the HTTPS front (default 128; 0 = unlimited).
+    #[serde(default = "default_max_inflight_handshakes")]
+    pub max_inflight_handshakes: usize,
+    /// TLS handshake deadline on the HTTPS front, in seconds (default 10; lower to 5 on small relays).
+    #[serde(default = "default_tls_handshake_timeout_secs")]
+    pub tls_handshake_timeout_secs: u64,
+    /// Enable TLS 1.3 session tickets for WS reconnect resumption (no 0-RTT; default true).
+    #[serde(default = "yes")]
+    pub tls_session_tickets: bool,
 }
 
 impl Default for LimitsSection {
@@ -862,6 +877,11 @@ impl Default for LimitsSection {
             client_rx_bytes_per_second: default_rx_bps(),
             client_rx_max_burst_bytes: default_rx_burst(),
             key_cache_capacity: default_key_cache(),
+            handshake_per_ip_per_10s: 0,
+            handshake_per_subnet_per_10s: 0,
+            max_inflight_handshakes: default_max_inflight_handshakes(),
+            tls_handshake_timeout_secs: default_tls_handshake_timeout_secs(),
+            tls_session_tickets: true,
         }
     }
 }
@@ -874,6 +894,12 @@ fn default_rx_burst() -> u32 {
 }
 fn default_key_cache() -> usize {
     4096
+}
+fn default_max_inflight_handshakes() -> usize {
+    128
+}
+fn default_tls_handshake_timeout_secs() -> u64 {
+    10
 }
 
 /// `[status]`

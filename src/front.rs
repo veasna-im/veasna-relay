@@ -56,6 +56,7 @@ struct Routes {
     upstream: SocketAddr,
     pkarr: Option<Arc<str>>,
     stickers: Option<Arc<crate::stickers::StickerService>>,
+    handshake_guard: Arc<crate::handshake_guard::HandshakeGuard>,
 }
 
 /// `/pkarr` and everything below it.
@@ -91,7 +92,10 @@ enum FrontTlsAcceptor {
 }
 
 /// Builds the front router's TLS state (and optional ACME background task).
-pub async fn build_front_tls(tls: &TlsSection) -> Result<(FrontTls, Option<JoinHandle<()>>)> {
+pub async fn build_front_tls(
+    tls: &TlsSection,
+    session_tickets: bool,
+) -> Result<(FrontTls, Option<JoinHandle<()>>)> {
     let builder = rustls::ServerConfig::builder_with_provider(Arc::new(crate::cert::tls_provider()))
         .with_safe_default_protocol_versions()
         .context("TLS protocol versions")?
@@ -105,7 +109,9 @@ pub async fn build_front_tls(tls: &TlsSection) -> Result<(FrontTls, Option<JoinH
             })
             .await
             .context("join")??;
-            let server_config = Arc::new(builder.with_single_cert(certs, key).context("TLS certificate")?);
+            let mut sc = builder.with_single_cert(certs, key).context("TLS certificate")?;
+            configure_session_tickets(&mut sc, session_tickets);
+            let server_config = Arc::new(sc);
             let acceptor = FrontTlsAcceptor::Manual(tokio_rustls::TlsAcceptor::from(server_config.clone()));
             Ok((
                 FrontTls {
@@ -124,7 +130,9 @@ pub async fn build_front_tls(tls: &TlsSection) -> Result<(FrontTls, Option<JoinH
             )
             .await
             .map_err(|e| anyhow!("cannot load TLS certificate: {e}"))?;
-            let server_config = Arc::new(builder.with_cert_resolver(resolver));
+            let mut sc = builder.with_cert_resolver(resolver);
+            configure_session_tickets(&mut sc, session_tickets);
+            let server_config = Arc::new(sc);
             let acceptor = FrontTlsAcceptor::Manual(tokio_rustls::TlsAcceptor::from(server_config.clone()));
             Ok((
                 FrontTls {
@@ -162,7 +170,9 @@ pub async fn build_front_tls(tls: &TlsSection) -> Result<(FrontTls, Option<JoinH
 
             let mut state = acme_cfg.state();
             let resolver = state.resolver().clone();
-            let server_config = Arc::new(builder.with_cert_resolver(resolver));
+            let mut sc = builder.with_cert_resolver(resolver);
+            configure_session_tickets(&mut sc, session_tickets);
+            let server_config = Arc::new(sc);
             let acceptor = FrontTlsAcceptor::Acme(state.acceptor());
             let acme_task = tokio::spawn(async move {
                 while let Some(event) = state.next().await {
@@ -213,6 +223,7 @@ pub async fn spawn(
     store: Arc<FileStore>,
     tls: Option<(FrontTls, Option<JoinHandle<()>>)>,
     stickers: Option<Arc<crate::stickers::StickerService>>,
+    handshake_guard: Arc<crate::handshake_guard::HandshakeGuard>,
 ) -> Result<FrontHandle> {
     let mut tasks = Vec::new();
     let routes = Routes {
@@ -220,6 +231,7 @@ pub async fn spawn(
         upstream,
         pkarr: cfg.files.pkarr_upstream.as_deref().map(Arc::from),
         stickers,
+        handshake_guard,
     };
 
     match (&cfg.tls, tls) {
@@ -322,22 +334,45 @@ async fn run_tls_loop(listener: TcpListener, tls: FrontTls, routes: Routes) {
                 continue;
             }
         };
+        let permit = match routes.handshake_guard.try_admit(peer.ip()) {
+            Ok(p) => p,
+            Err(reason) => {
+                tracing::debug!(?reason, "front HTTPS refused before TLS");
+                drop(stream);
+                continue;
+            }
+        };
         let tls = tls.clone();
         let routes = routes.clone();
         tokio::spawn(async move {
             // A client that connects and then says nothing (or stops mid-handshake) must not hold
-            // its socket for ever (veasna-relay#43): give up after TLS_HANDSHAKE_TIMEOUT.
-            let tls_stream = match tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, accept_tls(&tls, stream)).await
-            {
+            // its socket for ever (veasna-relay#43): give up after handshake timeout.
+            let timeout = routes.handshake_guard.timeout();
+            let tls_stream = match tokio::time::timeout(timeout, accept_tls(&tls, stream)).await {
                 Ok(Some(s)) => s,
                 Ok(None) => return,
                 Err(_) => {
+                    routes.handshake_guard.record_timeout();
                     tracing::debug!("front TLS handshake timed out");
                     return;
                 }
             };
+            // Release the in-flight handshake slot as soon as TLS completes so existing
+            // connections never consume handshake permits.
+            drop(permit);
             serve_io(tls_stream, routes, peer).await;
         });
+    }
+}
+
+/// Enables TLS 1.3 session tickets for WS reconnect resumption (never 0-RTT).
+fn configure_session_tickets(sc: &mut rustls::ServerConfig, enabled: bool) {
+    sc.max_early_data_size = 0;
+    if enabled {
+        match rustls::crypto::ring::Ticketer::new() {
+            Ok(ticketer) => sc.ticketer = ticketer,
+            Err(e) => tracing::warn!("TLS session ticketer unavailable: {e}"),
+        }
     }
 }
 
