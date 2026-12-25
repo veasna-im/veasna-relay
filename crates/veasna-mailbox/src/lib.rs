@@ -28,6 +28,7 @@ pub mod stamp;
 pub mod status;
 pub mod stickers;
 pub mod store;
+pub mod store_delta;
 
 pub use cert::{DeviceCert, mailbox_tag, verify_device_cert};
 pub use intro::{IntroRelease, IntroTicket, MailIntro, intro_hash};
@@ -35,6 +36,7 @@ pub use pass::{MailPass, derive_pass_seed, pass_public, sign_with_pass, verify_p
 pub use presence::{Presence, SeenDevice};
 pub use stamp::{StampEvent, StampSigner, TransitStamp};
 pub use store::{Limits, Mailboxes, OpenTicket, PutOutcome, Refusal, envelope_bytes_for};
+pub use store_delta::{MailboxMeta, PersistedStore, StoreDelta, StoreMeta};
 
 /// Ed25519 helpers on 32-byte seeds, as ImCloud uses them.
 pub mod ed {

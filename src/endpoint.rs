@@ -506,7 +506,10 @@ pub async fn spawn(
             let mut t = tokio::time::interval(Duration::from_secs(30));
             loop {
                 t.tick().await;
-                m.prune_and_save();
+                let m = m.clone();
+                if let Err(e) = tokio::task::spawn_blocking(move || m.prune_and_save()).await {
+                    tracing::warn!("mailbox upkeep task failed: {e}");
+                }
             }
         })
     });
@@ -554,6 +557,8 @@ pub struct MailboxService {
     relay_id: [u8; 32],
     pub assist: bool,
     state_file: PathBuf,
+    db: Option<Arc<crate::mailbox_db::MailboxDb>>,
+    save_lock: Mutex<()>,
     /// This relay's public URL (answers name it as `relay` for devices online here).
     public_url: String,
     /// The presence mesh (`[endpoint.presence] peers`), when another relay is listed.
@@ -630,10 +635,20 @@ impl MailboxService {
         presence_peers: &[String],
     ) -> Self {
         let limits = cfg.limits();
-        let mut store = std::fs::read(&cfg.state_file)
-            .ok()
-            .and_then(|b| Mailboxes::restore(&b, limits.clone()))
-            .unwrap_or_else(|| Mailboxes::new(limits));
+        let (db, mut store) = match crate::mailbox_db::MailboxDb::open(&cfg.state_file, limits.clone()) {
+            Ok((db, store)) => (Some(Arc::new(db)), store),
+            Err(e) => {
+                tracing::warn!(
+                    path = %cfg.state_file.display(),
+                    "mailbox: cannot open redb ({e}); falling back to legacy snapshot"
+                );
+                let store = std::fs::read(&cfg.state_file)
+                    .ok()
+                    .and_then(|b| Mailboxes::restore(&b, limits.clone()))
+                    .unwrap_or_else(|| Mailboxes::new(limits));
+                (None, store)
+            }
+        };
         store.intro_issuers = cfg.intro_issuers.iter().filter_map(|k| mhex::key32(k)).collect();
         // Envelopes on disk, only their index in memory (nokor-im/nokor#236).
         match store.with_spool(cfg.mail_dir()) {
@@ -645,6 +660,18 @@ impl MailboxService {
                 "mailbox: cannot use {} ({e}); envelopes stay in memory",
                 cfg.mail_dir().display()
             ),
+        }
+        if let Some(ref db) = db {
+            let delta = store.take_delta();
+            if !delta.is_empty()
+                && let Err(e) = db.apply(&delta)
+            {
+                tracing::warn!(
+                    "mailbox: failed to persist spool updates to {}: {e}",
+                    db.path().display()
+                );
+                store.mark_all_dirty();
+            }
         }
         tracing::info!(
             mailboxes = store.mailbox_count(),
@@ -661,6 +688,8 @@ impl MailboxService {
             relay_id: *key.public().as_bytes(),
             assist: cfg.assist,
             state_file: cfg.state_file.clone(),
+            db,
+            save_lock: Mutex::new(()),
             public_url: public_url.to_string(),
             mesh_peers: mesh.as_ref().map(|m| m.peer_ids()).unwrap_or_default(),
             mesh,
@@ -1102,8 +1131,28 @@ impl MailboxService {
         self.save();
     }
 
-    /// Writes the snapshot when something changed (to a temporary file, then renamed).
+    /// Persists only changed mailbox records to `redb` without holding the store lock during disk
+    /// I/O (veasna-relay#60). Falls back to writing the legacy JSON snapshot only if `redb` could
+    /// not be opened.
     pub fn save(&self) {
+        let _guard = self.save_lock.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(ref db) = self.db {
+            let delta = {
+                let mut s = self.lock();
+                if !s.is_dirty() {
+                    return;
+                }
+                s.take_delta()
+            };
+            if delta.is_empty() {
+                return;
+            }
+            if let Err(e) = db.apply(&delta) {
+                tracing::warn!("cannot save {}: {e}", db.path().display());
+                self.lock().mark_all_dirty();
+            }
+            return;
+        }
         let mut s = self.lock();
         if !s.is_dirty() {
             return;
@@ -1112,7 +1161,6 @@ impl MailboxService {
         if let Some(dir) = self.state_file.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        // Streamed straight to the file through a small buffer, not built as one big Vec.
         let r = std::fs::File::create(&tmp)
             .and_then(|f| {
                 let mut w = std::io::BufWriter::with_capacity(256 * 1024, f);

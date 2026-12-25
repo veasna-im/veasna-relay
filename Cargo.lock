@@ -2444,6 +2444,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "redb"
+version = "2.6.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3d64e07496d293ad8ed401c4d193d5b9f0f97671fbd5bf21d691a0c7d2c53dc8"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "redox_syscall"
 version = "0.5.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3641,6 +3650,7 @@ dependencies = [
  "n0-future",
  "qrcode",
  "rcgen",
+ "redb",
  "reqwest",
  "rustls",
  "rustls-pki-types",

@@ -235,9 +235,9 @@ pub struct OpenTicket {
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
-struct Counter {
-    start_ms: i64,
-    n: u32,
+pub struct Counter {
+    pub start_ms: i64,
+    pub n: u32,
 }
 
 /// The largest envelope (its JSON) a sender at `level` may leave: their relay file size,
@@ -290,6 +290,8 @@ pub struct Mailboxes {
     total_bytes: usize,
     #[serde(skip)]
     dirty: bool,
+    #[serde(skip)]
+    changes: crate::store_delta::DirtySet,
     /// Where envelopes are kept when they are not in memory (see [`Mailboxes::with_spool`]).
     #[serde(skip)]
     spool: Option<Spool>,
@@ -377,11 +379,12 @@ impl Mailboxes {
         let spool = Spool { dir: dir.into() };
         std::fs::create_dir_all(&spool.dir)?;
         let mut moved = 0;
-        for box_mail in self.mail.values_mut() {
+        for (tag, box_mail) in &mut self.mail {
             for m in box_mail.values_mut() {
                 if !m.envelope.is_null() {
                     spool.write(&m.id, &m.envelope)?;
                     m.envelope = serde_json::Value::Null;
+                    self.changes.mail.insert((tag.clone(), m.seq));
                     moved += 1;
                 }
             }
@@ -427,6 +430,141 @@ impl Mailboxes {
     /// Whether anything changed since the last snapshot.
     pub fn is_dirty(&self) -> bool {
         self.dirty
+    }
+
+    /// Reconstructs a store from tables loaded out of an embedded database.
+    pub fn from_persisted(limits: Limits, mut data: crate::store_delta::PersistedStore) -> Self {
+        let mut boxes = HashMap::with_capacity(data.boxes.len());
+        for (tag, meta) in data.boxes {
+            let pq = data.pq_keys.remove(&tag).unwrap_or_default();
+            boxes.insert(tag, Mailbox::from_parts(meta, pq));
+        }
+        let mut ids = HashMap::new();
+        let mut total_bytes = 0usize;
+        for (tag, box_mail) in &data.mail {
+            for m in box_mail.values() {
+                ids.insert(m.id.clone(), tag.clone());
+                total_bytes += m.size;
+            }
+        }
+        Mailboxes {
+            limits,
+            boxes,
+            mail: data.mail,
+            ids,
+            old_stamps: data.old_stamps,
+            counters: data.counters,
+            tickets: data.tickets,
+            intros_waiting: data.intros_waiting,
+            used_tickets: data.used_tickets,
+            intro_issuers: HashSet::new(),
+            levels: HashMap::new(),
+            badged: data.meta.badged,
+            blocked_roots: data.meta.blocked_roots,
+            next_seq: data.meta.next_seq.max(1),
+            total_bytes,
+            dirty: false,
+            changes: Default::default(),
+            spool: None,
+        }
+    }
+
+    /// Exports the entire store as a [`crate::store_delta::StoreDelta`] (used for one-time
+    /// migration from `mailbox.json` or recovery after a failed DB commit).
+    pub fn export_full(&self) -> crate::store_delta::StoreDelta {
+        let mut delta = crate::store_delta::StoreDelta::default();
+        for (tag, b) in &self.boxes {
+            delta.boxes.push((tag.clone(), Some(b.meta())));
+            for (dev, key) in &b.pq_keys {
+                delta.pq_keys.push((tag.clone(), dev.clone(), key.clone()));
+            }
+        }
+        for (tag, box_mail) in &self.mail {
+            for (&seq, m) in box_mail {
+                delta.mail.push((tag.clone(), seq, Some(m.clone())));
+            }
+        }
+        for (id, st) in &self.old_stamps {
+            delta.old_stamps.push((id.clone(), Some(st.clone())));
+        }
+        for (k, &c) in &self.counters {
+            delta.counters.push((k.clone(), Some(c)));
+        }
+        for (tag, t) in &self.tickets {
+            delta.tickets.push((tag.clone(), Some(t.clone())));
+        }
+        for (k, v) in &self.intros_waiting {
+            delta.intros_waiting.push((k.clone(), Some(v.clone())));
+        }
+        for (h, &until) in &self.used_tickets {
+            delta.used_tickets.push((h.clone(), Some(until)));
+        }
+        delta.meta = Some(crate::store_delta::StoreMeta {
+            next_seq: self.next_seq,
+            badged: self.badged.clone(),
+            blocked_roots: self.blocked_roots.clone(),
+        });
+        delta
+    }
+
+    /// Takes only the records changed since the last call and clears the dirty markers.
+    pub fn take_delta(&mut self) -> crate::store_delta::StoreDelta {
+        if self.changes.full {
+            let full = self.export_full();
+            self.dirty = false;
+            self.changes.clear();
+            return full;
+        }
+        let changes = std::mem::take(&mut self.changes);
+        self.dirty = false;
+        let mut delta = crate::store_delta::StoreDelta::default();
+        for tag in changes.boxes {
+            let meta = self.boxes.get(&tag).map(Mailbox::meta);
+            delta.boxes.push((tag, meta));
+        }
+        for (tag, dev) in changes.pq_keys {
+            if let Some(k) = self.boxes.get(&tag).and_then(|b| b.pq_keys.get(&dev)) {
+                delta.pq_keys.push((tag, dev, k.clone()));
+            }
+        }
+        for (tag, seq) in changes.mail {
+            let m = self.mail.get(&tag).and_then(|b| b.get(&seq)).cloned();
+            delta.mail.push((tag, seq, m));
+        }
+        for id in changes.old_stamps {
+            let st = self.old_stamps.get(&id).cloned();
+            delta.old_stamps.push((id, st));
+        }
+        for k in changes.counters {
+            let c = self.counters.get(&k).copied();
+            delta.counters.push((k, c));
+        }
+        for tag in changes.tickets {
+            let t = self.tickets.get(&tag).cloned();
+            delta.tickets.push((tag, t));
+        }
+        for k in changes.intros_waiting {
+            let v = self.intros_waiting.get(&k).cloned();
+            delta.intros_waiting.push((k, v));
+        }
+        for h in changes.used_tickets {
+            let u = self.used_tickets.get(&h).copied();
+            delta.used_tickets.push((h, u));
+        }
+        if changes.meta {
+            delta.meta = Some(crate::store_delta::StoreMeta {
+                next_seq: self.next_seq,
+                badged: self.badged.clone(),
+                blocked_roots: self.blocked_roots.clone(),
+            });
+        }
+        delta
+    }
+
+    /// Forces the next [`Self::take_delta`] to export all records (used after a failed DB commit).
+    pub fn mark_all_dirty(&mut self) {
+        self.dirty = true;
+        self.changes.full = true;
     }
 
     pub fn mailbox_count(&self) -> usize {
@@ -477,6 +615,7 @@ impl Mailboxes {
                 && let Some(st) = TransitStamp::sign(signer, &m.id, StampEvent::Fetched, now)
             {
                 m.stamps.push(st);
+                self.changes.mail.insert((tag.clone(), m.seq));
                 self.dirty = true;
             }
         }
@@ -484,28 +623,34 @@ impl Mailboxes {
 
     /// Voids every delegation of `tag` issued before `now`.
     pub fn revoke_delegations(&mut self, tag: &str, now: i64) {
-        if let Some(b) = self.boxes.get_mut(&tag.trim().to_lowercase()) {
+        let key = tag.trim().to_lowercase();
+        if let Some(b) = self.boxes.get_mut(&key) {
             b.delegations_from_ms = now;
+            self.changes.boxes.insert(key);
             self.dirty = true;
         }
     }
 
     /// Sets who may see a person's status.
     pub fn set_visibility(&mut self, tag: &str, v: crate::status::Visibility) {
-        if let Some(b) = self.boxes.get_mut(&tag.trim().to_lowercase())
+        let key = tag.trim().to_lowercase();
+        if let Some(b) = self.boxes.get_mut(&key)
             && b.visibility != v
         {
             b.visibility = v;
+            self.changes.boxes.insert(key);
             self.dirty = true;
         }
     }
 
     /// Notes that a person was online now (written at most once a minute).
     pub fn note_online(&mut self, tag: &str, now: i64) {
-        if let Some(b) = self.boxes.get_mut(&tag.trim().to_lowercase())
+        let key = tag.trim().to_lowercase();
+        if let Some(b) = self.boxes.get_mut(&key)
             && now - b.last_online_ms >= 60_000
         {
             b.last_online_ms = now;
+            self.changes.boxes.insert(key);
             self.dirty = true;
         }
     }
@@ -523,6 +668,9 @@ impl Mailboxes {
         } else {
             self.badged.remove(&tag)
         };
+        if changed {
+            self.changes.meta = true;
+        }
         self.dirty |= changed;
     }
 
@@ -566,11 +714,15 @@ impl Mailboxes {
             .collect();
         for k in gone {
             self.boxes.remove(&k);
-            self.badged.remove(&k);
+            self.changes.boxes.insert(k.clone());
+            if self.badged.remove(&k) {
+                self.changes.meta = true;
+            }
             if let Some(mail) = self.mail.remove(&k) {
                 for m in mail.into_values() {
                     self.ids.remove(&m.id);
                     self.total_bytes -= m.size;
+                    self.changes.mail.insert((k.clone(), m.seq));
                     if let Some(sp) = &self.spool {
                         sp.remove(&m.id);
                     }
@@ -592,35 +744,72 @@ impl Mailboxes {
         // Status data (nokor #155): devices that haven't registered for 14 days lose the right
         // to beat, and a mailbox unused that long forgets its "last seen".
         let keep = crate::status::STATUS_KEEP_MS;
-        for b in self.boxes.values_mut() {
+        for (k, b) in &mut self.boxes {
             let before = b.devices.len();
             b.devices.retain(|_, t| now - *t <= keep);
+            let mut changed = b.devices.len() != before;
             if now - b.last_seen_ms > keep && b.last_online_ms != 0 {
                 b.last_online_ms = 0;
-                self.dirty = true;
+                changed = true;
             }
-            if b.devices.len() != before {
+            if changed {
+                self.changes.boxes.insert(k.clone());
                 self.dirty = true;
             }
         }
-        self.counters.retain(|_, c| now - c.start_ms < 2 * DAY);
-        for t in self.tickets.values_mut() {
+        self.counters.retain(|k, c| {
+            let keep_c = now - c.start_ms < 2 * DAY;
+            if !keep_c {
+                self.changes.counters.insert(k.clone());
+                self.dirty = true;
+            }
+            keep_c
+        });
+        for (tag, t) in &mut self.tickets {
+            let before = t.len();
             t.retain(|x| x.expires_ms > now);
+            if t.len() != before {
+                self.changes.tickets.insert(tag.clone());
+                self.dirty = true;
+            }
         }
         self.tickets.retain(|_, t| !t.is_empty());
-        self.intros_waiting.retain(|_, (_, until)| *until > now);
-        self.used_tickets.retain(|_, until| *until > now);
-        self.old_stamps.retain(|_, (until, _)| *until >= now);
+        self.intros_waiting.retain(|k, (_, until)| {
+            let keep_i = *until > now;
+            if !keep_i {
+                self.changes.intros_waiting.insert(k.clone());
+                self.dirty = true;
+            }
+            keep_i
+        });
+        self.used_tickets.retain(|h, until| {
+            let keep_u = *until > now;
+            if !keep_u {
+                self.changes.used_tickets.insert(h.clone());
+                self.dirty = true;
+            }
+            keep_u
+        });
+        self.old_stamps.retain(|id, (until, _)| {
+            let keep_s = *until >= now;
+            if !keep_s {
+                self.changes.old_stamps.insert(id.clone());
+                self.dirty = true;
+            }
+            keep_s
+        });
     }
 
     fn remove_mail(&mut self, mailbox: &str, seq: u64, now: i64) {
         if let Some(m) = self.mail.get_mut(mailbox).and_then(|b| b.remove(&seq)) {
             self.ids.remove(&m.id);
             self.total_bytes -= m.size;
+            self.changes.mail.insert((mailbox.to_string(), seq));
             if let Some(sp) = &self.spool {
                 sp.remove(&m.id);
             }
             if !m.stamps.is_empty() {
+                self.changes.old_stamps.insert(m.id.clone());
                 self.old_stamps
                     .insert(m.id.clone(), (now + STAMP_KEEP_MS, m.stamps));
             }
@@ -687,10 +876,13 @@ impl Mailboxes {
         if b.devices.len() < 64 || b.devices.contains_key(&dev) {
             b.devices.insert(dev.clone(), now);
         }
+        let mut pinned_new_pq = None;
         if let Some(k) = pq_key
             && b.pq_keys.len() < 64
+            && !b.pq_keys.contains_key(&dev)
         {
-            b.pq_keys.entry(dev).or_insert(k);
+            b.pq_keys.insert(dev.clone(), k);
+            pinned_new_pq = Some(dev);
         }
         // A member's own registration outlasts a visitor's; never the other way round.
         b.visitor &= visitor;
@@ -708,15 +900,19 @@ impl Mailboxes {
             root_pub_hex: b.root_hex.clone(),
             secured: b.secured,
             passes: b.passes.len(),
-            mailbox_hex: tag,
+            mailbox_hex: tag.clone(),
         };
+        self.changes.boxes.insert(tag.clone());
+        if let Some(dev) = pinned_new_pq {
+            self.changes.pq_keys.insert((tag, dev));
+        }
         self.dirty = true;
         Ok(r)
     }
 
     /// Counts one use of `key` in a fixed window; false (nothing counted) at `max`.
     fn consume(&mut self, key: String, window_ms: i64, max: u32, now: i64) -> bool {
-        let c = self.counters.entry(key).or_default();
+        let c = self.counters.entry(key.clone()).or_default();
         if now - c.start_ms >= window_ms {
             *c = Counter { start_ms: now, n: 0 };
         }
@@ -724,6 +920,7 @@ impl Mailboxes {
             return false;
         }
         c.n += 1;
+        self.changes.counters.insert(key);
         self.dirty = true;
         true
     }
@@ -945,6 +1142,8 @@ impl Mailboxes {
         };
         if let Some((k, h, until)) = intro_key {
             let until = until.min(now + self.limits.intro_ttl_ms);
+            self.changes.intros_waiting.insert(k.clone());
+            self.changes.used_tickets.insert(h.clone());
             self.intros_waiting.insert(k, (h.clone(), until));
             self.used_tickets.insert(h, until);
         }
@@ -954,8 +1153,10 @@ impl Mailboxes {
         let stamp = signer.and_then(|sg| TransitStamp::sign(sg, &id, StampEvent::Held, now));
         let seq = self.next_seq.max(1);
         self.next_seq = seq + 1;
+        self.changes.meta = true;
         self.ids.insert(id.clone(), tag.clone());
         self.total_bytes += size;
+        self.changes.mail.insert((tag.clone(), seq));
         self.mail.entry(tag.clone()).or_default().insert(
             seq,
             Mail {
@@ -992,6 +1193,7 @@ impl Mailboxes {
             return Err(Refusal::NotRegistered);
         };
         b.last_seen_ms = now;
+        self.changes.boxes.insert(tag.clone());
         self.dirty = true;
         for a in ack_ids {
             if let Some(id) = hex::key32(a)
@@ -1032,6 +1234,7 @@ impl Mailboxes {
                     && let Some(st) = TransitStamp::sign(sg, &m.id, StampEvent::Fetched, now)
                 {
                     m.stamps.push(st);
+                    self.changes.mail.insert((tag.clone(), m.seq));
                 }
                 next = next.max(m.seq);
                 let mut item = m.clone();
@@ -1094,8 +1297,13 @@ impl Mailboxes {
             None => self.limits.intro_open_per_sender,
         };
         let ttl = self.limits.intro_ttl_ms;
-        let open = self.tickets.entry(tag).or_default();
+        let open = self.tickets.entry(tag.clone()).or_default();
+        let before = open.len();
         open.retain(|x| x.expires_ms > now);
+        if open.len() != before {
+            self.changes.tickets.insert(tag.clone());
+            self.dirty = true;
+        }
         let t = match open.iter().find(|x| x.h == h) {
             Some(x) => x.clone(),
             None if open.len() >= max => return Err(Refusal::IntroLimit),
@@ -1106,6 +1314,7 @@ impl Mailboxes {
                     expires_ms: now + ttl,
                 };
                 open.push(x.clone());
+                self.changes.tickets.insert(tag);
                 self.dirty = true;
                 x
             }
@@ -1140,6 +1349,7 @@ impl Mailboxes {
         open.retain(|x| !freed.contains(&x.h));
         let n = before - open.len();
         if n > 0 {
+            self.changes.tickets.insert(tag);
             self.dirty = true;
         }
         n
@@ -1153,7 +1363,9 @@ impl Mailboxes {
         };
         let mut n = 0;
         for k in pass_keys.iter().take(256).filter_map(|k| hex::key32(k)) {
-            if self.intros_waiting.remove(&format!("{tag}:{k}")).is_some() {
+            let key = format!("{tag}:{k}");
+            if self.intros_waiting.remove(&key).is_some() {
+                self.changes.intros_waiting.insert(key);
                 n += 1;
             }
         }
@@ -1241,6 +1453,7 @@ impl Mailboxes {
         for m in mail.into_values() {
             self.ids.remove(&m.id);
             self.total_bytes -= m.size;
+            self.changes.mail.insert((tag.clone(), m.seq));
             if let Some(sp) = &self.spool {
                 sp.remove(&m.id);
             }
@@ -1255,9 +1468,14 @@ impl Mailboxes {
     pub fn drop_mailbox(&mut self, tag_hex: &str) -> bool {
         let tag = tag_hex.trim().to_lowercase();
         self.clear_mailbox(&tag);
-        self.badged.remove(&tag);
+        if self.badged.remove(&tag) {
+            self.changes.meta = true;
+        }
         self.levels.remove(&tag);
         let gone = self.boxes.remove(&tag).is_some();
+        if gone {
+            self.changes.boxes.insert(tag);
+        }
         self.dirty |= gone;
         gone
     }
@@ -1270,6 +1488,7 @@ impl Mailboxes {
         };
         self.drop_mailbox(&hex::encode(&mailbox_tag(&root)));
         self.blocked_roots.insert(hex::encode(&root));
+        self.changes.meta = true;
         self.dirty = true;
         true
     }
@@ -1277,6 +1496,9 @@ impl Mailboxes {
     /// Lifts a block. Returns whether the root was blocked.
     pub fn unblock_root(&mut self, root_hex: &str) -> bool {
         let gone = self.blocked_roots.remove(&root_hex.trim().to_lowercase());
+        if gone {
+            self.changes.meta = true;
+        }
         self.dirty |= gone;
         gone
     }
