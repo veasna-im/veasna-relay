@@ -244,6 +244,20 @@ pub struct EndpointSection {
     /// A session without a frame for this long is closed (seconds, at least 30).
     #[serde(default = "default_idle_secs")]
     pub idle_timeout_secs: u64,
+    /// Opt-in: tighten idle session timeouts by session tier (`tier0_idle_timeout_secs` for
+    /// listed/registered sessions, `tier2_idle_timeout_secs` for unregistered sessions) and
+    /// shorten them further under elevated/critical memory pressure. `false` (default) uses
+    /// flat `idle_timeout_secs` for all sessions.
+    #[serde(default)]
+    pub adaptive_idle_timeouts: bool,
+    /// Idle timeout in seconds for Tier 0/1 (listed or registered) sessions when
+    /// `adaptive_idle_timeouts = true` (default 30; clamped to at least 30 so 25 s pings stay alive).
+    #[serde(default = "default_tier0_idle_secs")]
+    pub tier0_idle_timeout_secs: u64,
+    /// Idle timeout in seconds for Tier 2 (unlisted/unregistered) sessions when
+    /// `adaptive_idle_timeouts = true` (default 10; clamped to at least 5).
+    #[serde(default = "default_tier2_idle_secs")]
+    pub tier2_idle_timeout_secs: u64,
     /// `[endpoint.mailbox]`: the secured mailbox (protocol version 2, see `PROTOCOL.md`).
     #[serde(default)]
     pub mailbox: MailboxSection,
@@ -740,6 +754,9 @@ impl Default for EndpointSection {
             public_url: None,
             max_sessions: default_max_sessions(),
             idle_timeout_secs: default_idle_secs(),
+            adaptive_idle_timeouts: false,
+            tier0_idle_timeout_secs: default_tier0_idle_secs(),
+            tier2_idle_timeout_secs: default_tier2_idle_secs(),
             mailbox: MailboxSection::default(),
             rendezvous: RendezvousSection::default(),
             shake: ShakeSection::default(),
@@ -762,6 +779,14 @@ fn default_max_sessions() -> usize {
 
 fn default_idle_secs() -> u64 {
     90
+}
+
+fn default_tier0_idle_secs() -> u64 {
+    30
+}
+
+fn default_tier2_idle_secs() -> u64 {
+    10
 }
 
 /// `[access]`
