@@ -26,9 +26,11 @@ const EST_BYTES_PER_WS: u64 = 68 * 1024;
 const EST_BYTES_PER_QUIC: u64 = 90 * 1024;
 /// How often `/proc/self/status` is sampled for memory-pressure shedding.
 const PRESSURE_POLL_INTERVAL: Duration = Duration::from_secs(5);
-/// Watermarks (percent of memory limit).
-const ELEVATED_PCT: u64 = 70;
-const CRITICAL_PCT: u64 = 85;
+/// Watermarks with hysteresis (percent of memory limit).
+const ELEVATED_ENTER_PCT: u64 = 70;
+const ELEVATED_EXIT_PCT: u64 = 60;
+const CRITICAL_ENTER_PCT: u64 = 85;
+const CRITICAL_EXIT_PCT: u64 = 75;
 
 /// Effective connection/session caps after optional cgroup auto-sizing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -105,17 +107,42 @@ pub enum PressureLevel {
 }
 
 impl PressureLevel {
-    pub fn from_ratio(rss_bytes: u64, limit_bytes: u64) -> Self {
+    /// Transitions from `prev` using hysteresis so RSS near a boundary does not flap every 5 s:
+    /// - Enter Elevated >= 70%, return to Normal < 60%.
+    /// - Enter Critical >= 85%, leave Critical < 75% (to Normal if < 60%, else Elevated).
+    pub fn next(prev: Self, rss_bytes: u64, limit_bytes: u64) -> Self {
         if limit_bytes == 0 {
             return Self::Normal;
         }
         let pct = rss_bytes.saturating_mul(100) / limit_bytes;
-        if pct >= CRITICAL_PCT {
-            Self::Critical
-        } else if pct >= ELEVATED_PCT {
-            Self::Elevated
-        } else {
-            Self::Normal
+        match prev {
+            Self::Normal => {
+                if pct >= CRITICAL_ENTER_PCT {
+                    Self::Critical
+                } else if pct >= ELEVATED_ENTER_PCT {
+                    Self::Elevated
+                } else {
+                    Self::Normal
+                }
+            }
+            Self::Elevated => {
+                if pct >= CRITICAL_ENTER_PCT {
+                    Self::Critical
+                } else if pct < ELEVATED_EXIT_PCT {
+                    Self::Normal
+                } else {
+                    Self::Elevated
+                }
+            }
+            Self::Critical => {
+                if pct < ELEVATED_EXIT_PCT {
+                    Self::Normal
+                } else if pct < CRITICAL_EXIT_PCT {
+                    Self::Elevated
+                } else {
+                    Self::Critical
+                }
+            }
         }
     }
 }
@@ -123,18 +150,18 @@ impl PressureLevel {
 /// Optional features that may be shed under memory pressure (core relay + mailbox stay alive).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShedFeature {
-    Shake,
+    Stickers,
     Files,
     PresenceMesh,
-    Stickers,
+    Shake,
 }
 
 impl ShedFeature {
     pub fn shed_at(self, pressure: PressureLevel) -> bool {
         match (self, pressure) {
             (_, PressureLevel::Normal) => false,
-            (ShedFeature::Shake | ShedFeature::Files, PressureLevel::Elevated) => true,
-            (ShedFeature::PresenceMesh | ShedFeature::Stickers, PressureLevel::Elevated) => false,
+            (ShedFeature::Stickers | ShedFeature::Files, PressureLevel::Elevated) => true,
+            (ShedFeature::PresenceMesh | ShedFeature::Shake, PressureLevel::Elevated) => false,
             (_, PressureLevel::Critical) => true,
         }
     }
@@ -144,8 +171,10 @@ impl ShedFeature {
 #[derive(Debug, Clone, Serialize)]
 pub struct GuardrailsStats {
     pub pressure: PressureLevel,
+    pub shed_under_pressure: bool,
     pub effective_max_connections: usize,
     pub effective_max_sessions: usize,
+    pub effective_status_cache_max: usize,
     pub auto_sized: bool,
     pub inflight_bytes: usize,
     pub max_inflight_bytes: usize,
@@ -157,6 +186,7 @@ pub struct GuardrailsStats {
 #[derive(Debug)]
 pub struct MemoryGuard {
     caps: EffectiveCaps,
+    shed_under_pressure: bool,
     max_inflight_bytes: usize,
     status_cache_max_entries: usize,
     inflight_bytes: AtomicUsize,
@@ -167,21 +197,32 @@ pub struct MemoryGuard {
 
 impl MemoryGuard {
     pub fn new(caps: EffectiveCaps, max_inflight_mib: usize) -> Arc<Self> {
-        Self::with_status_cache(caps, max_inflight_mib, 4096)
+        Self::with_options(caps, false, max_inflight_mib, 100_000)
     }
 
-    pub fn with_status_cache(
+    pub fn with_options(
         caps: EffectiveCaps,
+        shed_under_pressure: bool,
         max_inflight_mib: usize,
-        status_cache_max_entries: usize,
+        configured_status_cache_max: usize,
     ) -> Arc<Self> {
         let past = Instant::now()
             .checked_sub(PRESSURE_POLL_INTERVAL)
             .unwrap_or_else(Instant::now);
+        let status_cache_max_entries = if caps.auto_sized
+            && caps
+                .memory_limit_bytes
+                .is_some_and(|b| b <= 2 * 1024 * 1024 * 1024)
+        {
+            configured_status_cache_max.clamp(64, 4_096)
+        } else {
+            configured_status_cache_max.max(64)
+        };
         Arc::new(Self {
             caps,
+            shed_under_pressure,
             max_inflight_bytes: max_inflight_mib.saturating_mul(1024 * 1024),
-            status_cache_max_entries: status_cache_max_entries.max(64),
+            status_cache_max_entries,
             inflight_bytes: AtomicUsize::new(0),
             shed_total: AtomicU64::new(0),
             inflight_rejected: AtomicU64::new(0),
@@ -203,22 +244,34 @@ impl MemoryGuard {
             return PressureLevel::Normal;
         };
         let now = Instant::now();
-        {
+        let prev = {
             let guard = self.cached_pressure.lock().unwrap_or_else(|p| p.into_inner());
             if now.duration_since(guard.0) < PRESSURE_POLL_INTERVAL {
                 return guard.1;
             }
-        }
+            guard.1
+        };
         let level = ProcessStats::capture()
             .rss_bytes
-            .map(|rss| PressureLevel::from_ratio(rss, limit))
+            .map(|rss| PressureLevel::next(prev, rss, limit))
             .unwrap_or(PressureLevel::Normal);
+        if level != prev {
+            tracing::warn!(
+                ?prev,
+                ?level,
+                limit_bytes = limit,
+                "relay memory pressure changed"
+            );
+        }
         *self.cached_pressure.lock().unwrap_or_else(|p| p.into_inner()) = (now, level);
         level
     }
 
-    /// Returns `true` when `feature` should be shed due to memory pressure.
+    /// Returns `true` when `shed_under_pressure` is enabled and `feature` should be shed.
     pub fn should_shed(&self, feature: ShedFeature) -> bool {
+        if !self.shed_under_pressure {
+            return false;
+        }
         let shed = feature.shed_at(self.pressure());
         if shed {
             self.shed_total.fetch_add(1, Ordering::Relaxed);
@@ -260,8 +313,10 @@ impl MemoryGuard {
     pub fn stats(&self) -> GuardrailsStats {
         GuardrailsStats {
             pressure: self.pressure(),
+            shed_under_pressure: self.shed_under_pressure,
             effective_max_connections: self.caps.max_connections,
             effective_max_sessions: self.caps.max_sessions,
+            effective_status_cache_max: self.status_cache_max_entries,
             auto_sized: self.caps.auto_sized,
             inflight_bytes: self.inflight_bytes.load(Ordering::Relaxed),
             max_inflight_bytes: self.max_inflight_bytes,
@@ -307,18 +362,36 @@ mod tests {
     }
 
     #[test]
-    fn pressure_watermarks_and_feature_shedding_order() {
-        assert_eq!(PressureLevel::from_ratio(690, 1000), PressureLevel::Normal);
-        assert_eq!(PressureLevel::from_ratio(700, 1000), PressureLevel::Elevated);
-        assert_eq!(PressureLevel::from_ratio(850, 1000), PressureLevel::Critical);
+    fn pressure_hysteresis_and_feature_shedding_order() {
+        // Enter Elevated at 70%, stay Elevated at 65%, drop to Normal below 60%.
+        let mut p = PressureLevel::Normal;
+        p = PressureLevel::next(p, 690, 1000);
+        assert_eq!(p, PressureLevel::Normal);
+        p = PressureLevel::next(p, 700, 1000);
+        assert_eq!(p, PressureLevel::Elevated);
+        p = PressureLevel::next(p, 650, 1000);
+        assert_eq!(p, PressureLevel::Elevated);
+        p = PressureLevel::next(p, 590, 1000);
+        assert_eq!(p, PressureLevel::Normal);
 
-        assert!(!ShedFeature::Shake.shed_at(PressureLevel::Normal));
-        assert!(ShedFeature::Shake.shed_at(PressureLevel::Elevated));
+        // Enter Critical at 85%, stay Critical at 78%, drop to Elevated at 74%, Normal below 60%.
+        p = PressureLevel::next(p, 850, 1000);
+        assert_eq!(p, PressureLevel::Critical);
+        p = PressureLevel::next(p, 780, 1000);
+        assert_eq!(p, PressureLevel::Critical);
+        p = PressureLevel::next(p, 740, 1000);
+        assert_eq!(p, PressureLevel::Elevated);
+        p = PressureLevel::next(p, 590, 1000);
+        assert_eq!(p, PressureLevel::Normal);
+
+        // Shedding order: Stickers + Files at Elevated; PresenceMesh + Shake only at Critical.
+        assert!(!ShedFeature::Stickers.shed_at(PressureLevel::Normal));
+        assert!(ShedFeature::Stickers.shed_at(PressureLevel::Elevated));
         assert!(ShedFeature::Files.shed_at(PressureLevel::Elevated));
         assert!(!ShedFeature::PresenceMesh.shed_at(PressureLevel::Elevated));
-        assert!(!ShedFeature::Stickers.shed_at(PressureLevel::Elevated));
+        assert!(!ShedFeature::Shake.shed_at(PressureLevel::Elevated));
         assert!(ShedFeature::PresenceMesh.shed_at(PressureLevel::Critical));
-        assert!(ShedFeature::Stickers.shed_at(PressureLevel::Critical));
+        assert!(ShedFeature::Shake.shed_at(PressureLevel::Critical));
     }
 
     #[test]

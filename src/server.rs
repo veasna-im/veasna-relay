@@ -161,20 +161,22 @@ pub async fn start(cfg: &Config) -> Result<RunningRelay> {
         cfg.access.max_connections,
         cfg.endpoint.max_sessions,
     );
+    let guard = crate::guardrails::MemoryGuard::with_options(
+        effective_caps,
+        cfg.limits.shed_under_pressure,
+        cfg.limits.max_inflight_mib,
+        cfg.limits.status_cache_max_entries,
+    );
     tracing::info!(
         auto_sized = effective_caps.auto_sized,
+        shed_under_pressure = cfg.limits.shed_under_pressure,
         memory_limit_bytes = ?effective_caps.memory_limit_bytes,
         max_connections = effective_caps.max_connections,
         max_sessions = effective_caps.max_sessions,
         max_inflight_mib = cfg.limits.max_inflight_mib,
-        status_cache_max = cfg.limits.status_cache_max_entries,
+        status_cache_max = guard.status_cache_max_entries(),
         tls_buffer_limit_kib = cfg.limits.tls_buffer_limit_kib,
         "relay guardrails configured"
-    );
-    let guard = crate::guardrails::MemoryGuard::with_status_cache(
-        effective_caps,
-        cfg.limits.max_inflight_mib,
-        cfg.limits.status_cache_max_entries,
     );
 
     let access = Arc::new(RelayAccess::new(
