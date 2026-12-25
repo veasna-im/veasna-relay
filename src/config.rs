@@ -251,7 +251,8 @@ pub struct EndpointSection {
     #[serde(default)]
     pub adaptive_idle_timeouts: bool,
     /// Idle timeout in seconds for Tier 0/1 (listed or registered) sessions when
-    /// `adaptive_idle_timeouts = true` (default 30; clamped to at least 30 so 25 s pings stay alive).
+    /// `adaptive_idle_timeouts = true` (default 60; clamped to at least 60 = `2 * ping_secs + 10`
+    /// so one missed mobile ping never triggers a reconnect storm, even under memory pressure).
     #[serde(default = "default_tier0_idle_secs")]
     pub tier0_idle_timeout_secs: u64,
     /// Idle timeout in seconds for Tier 2 (unlisted/unregistered) sessions when
@@ -782,7 +783,7 @@ fn default_idle_secs() -> u64 {
 }
 
 fn default_tier0_idle_secs() -> u64 {
-    30
+    60
 }
 
 fn default_tier2_idle_secs() -> u64 {

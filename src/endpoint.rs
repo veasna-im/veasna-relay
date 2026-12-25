@@ -1552,6 +1552,11 @@ fn err(code: &str, message: &str) -> serde_json::Value {
 }
 
 /// What a session works with.
+/// Minimum idle timeout for Tier 0/1 (listed or registered/delegated) sessions:
+/// `2 * PING_SECS + 10 s` (60 s) so one lost mobile ping never cuts a healthy session
+/// or triggers a reconnect storm under memory pressure.
+const REGISTERED_IDLE_FLOOR_SECS: u64 = PING_SECS * 2 + 10;
+
 #[derive(Debug, Clone, Copy)]
 struct IdlePolicy {
     base: Duration,
@@ -1563,7 +1568,8 @@ struct IdlePolicy {
 impl IdlePolicy {
     fn from_cfg(cfg: &EndpointSection) -> Self {
         let base = Duration::from_secs(cfg.idle_timeout_secs.max(PING_SECS + 5));
-        let tier0 = Duration::from_secs(cfg.tier0_idle_timeout_secs.max(PING_SECS + 5)).min(base);
+        let tier0 = Duration::from_secs(cfg.tier0_idle_timeout_secs.max(REGISTERED_IDLE_FLOOR_SECS))
+            .min(base.max(Duration::from_secs(REGISTERED_IDLE_FLOOR_SECS)));
         let tier2 = Duration::from_secs(cfg.tier2_idle_timeout_secs.max(5)).min(base);
         Self {
             base,
@@ -1582,23 +1588,15 @@ impl IdlePolicy {
         if !self.adaptive {
             return self.base;
         }
-        let normal = match tier {
+        match tier {
+            // Registered / listed sessions never tighten below REGISTERED_IDLE_FLOOR_SECS
+            // (60 s), even under memory pressure, to prevent reconnect storms.
             SessionTier::Tier0 | SessionTier::Tier1 => self.tier0,
-            SessionTier::Tier2 => self.tier2,
-        };
-        match pressure {
-            PressureLevel::Normal => normal,
-            PressureLevel::Elevated => match tier {
-                SessionTier::Tier0 | SessionTier::Tier1 => {
-                    Duration::from_secs((normal.as_secs() * 2 / 3).max(15))
-                }
-                SessionTier::Tier2 => Duration::from_secs((normal.as_secs() / 2).max(5)),
-            },
-            PressureLevel::Critical => match tier {
-                SessionTier::Tier0 | SessionTier::Tier1 => {
-                    Duration::from_secs((normal.as_secs() / 2).max(15))
-                }
-                SessionTier::Tier2 => Duration::from_secs(5),
+            // Only unregistered Tier 2 sessions tighten aggressively under memory pressure.
+            SessionTier::Tier2 => match pressure {
+                PressureLevel::Normal => self.tier2,
+                PressureLevel::Elevated => Duration::from_secs((self.tier2.as_secs() / 2).max(5)),
+                PressureLevel::Critical => Duration::from_secs(5),
             },
         }
     }
@@ -2272,31 +2270,23 @@ mod tests {
             ..Default::default()
         };
         let p = IdlePolicy::from_cfg(&cfg);
-        assert_eq!(
-            p.effective(SessionTier::Tier0, PressureLevel::Normal),
-            Duration::from_secs(30)
-        );
-        assert_eq!(
-            p.effective(SessionTier::Tier1, PressureLevel::Normal),
-            Duration::from_secs(30)
-        );
+        // Registered / listed sessions stay at >= 60 s (2 * ping_secs + 10) at every pressure level.
+        for level in [
+            PressureLevel::Normal,
+            PressureLevel::Elevated,
+            PressureLevel::Critical,
+        ] {
+            assert_eq!(p.effective(SessionTier::Tier0, level), Duration::from_secs(60));
+            assert_eq!(p.effective(SessionTier::Tier1, level), Duration::from_secs(60));
+        }
+        // Only unregistered Tier 2 tightens under pressure.
         assert_eq!(
             p.effective(SessionTier::Tier2, PressureLevel::Normal),
             Duration::from_secs(10)
         );
-
-        assert_eq!(
-            p.effective(SessionTier::Tier0, PressureLevel::Elevated),
-            Duration::from_secs(20)
-        );
         assert_eq!(
             p.effective(SessionTier::Tier2, PressureLevel::Elevated),
             Duration::from_secs(5)
-        );
-
-        assert_eq!(
-            p.effective(SessionTier::Tier0, PressureLevel::Critical),
-            Duration::from_secs(15)
         );
         assert_eq!(
             p.effective(SessionTier::Tier2, PressureLevel::Critical),
