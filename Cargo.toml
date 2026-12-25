@@ -51,6 +51,10 @@ qrcode = { version = "0.15", default-features = false }
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+[dependencies.mimalloc]
+version = "0.1"
+default-features = false
+
 [dev-dependencies]
 iroh-dns = "1.7"
 rcgen = "0.14"

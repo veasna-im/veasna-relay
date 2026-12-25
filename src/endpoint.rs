@@ -360,6 +360,7 @@ pub async fn spawn(
     hub: Arc<crate::stats::StatsHub>,
     reload: crate::admin::ReloadTriggers,
     stickers: Option<Arc<crate::stickers::StickerService>>,
+    guard: Arc<crate::guardrails::MemoryGuard>,
 ) -> Result<EndpointHandle> {
     let key = load_or_create_key(&cfg.secret_key_file)?;
     access.allow_own(key.public());
@@ -370,6 +371,8 @@ pub async fn spawn(
             cfg.public_url.as_deref().unwrap_or_default(),
             &cfg.presence.peers,
         )?;
+        m.set_status_cache_max(guard.status_cache_max_entries());
+        m.set_guard(guard.clone());
         m.trace = crate::trace::Trace::open(&cfg.trace, &hex(key.public().as_bytes()));
         Some(Arc::new(m))
     } else {
@@ -443,7 +446,7 @@ pub async fn spawn(
     };
     let ep = endpoint.clone();
     let idle = Duration::from_secs(cfg.idle_timeout_secs.max(PING_SECS + 5));
-    let max_sessions = cfg.max_sessions.max(1);
+    let max_sessions = guard.caps().max_sessions.max(1);
     let sessions = Arc::new(Semaphore::new(max_sessions));
     let sessions_out = sessions.clone();
     let session_tracker = Arc::new(crate::subsystem_stats::SessionTracker::new());
@@ -465,6 +468,7 @@ pub async fn spawn(
             let access = access.clone();
             let sessions = sessions.clone();
             let session_tracker = session_tracker.clone();
+            let guard = guard.clone();
             let mb = mb.clone();
             let rdv = rdv.clone();
             let shk = shk.clone();
@@ -498,6 +502,7 @@ pub async fn spawn(
                     stickers: st.as_deref(),
                     admin: ad.as_deref(),
                     session_tracker: &session_tracker,
+                    guard: &guard,
                     client_ip: access.client_ip(&peer),
                 };
                 if let Err(e) = serve_session(&conn, idle, &ctx).await {
@@ -587,6 +592,10 @@ pub struct MailboxService {
     penalty: Mutex<veasna_mailbox::status::Penalty>,
     /// `presence_status` mesh answers, 30 s per (mailbox, asker's pass).
     status_cache: Mutex<std::collections::HashMap<String, (i64, veasna_mailbox::status::StatusAnswer)>>,
+    /// Maximum entries kept in `status_cache`.
+    status_cache_max: usize,
+    /// Optional memory guardrail (sheds presence_mesh forwarding at Critical pressure).
+    guard: Option<Arc<crate::guardrails::MemoryGuard>>,
     /// When the "nearly full" warning was last logged (ms).
     full_warned_ms: std::sync::atomic::AtomicI64,
 }
@@ -634,6 +643,22 @@ impl MailCounters {
 }
 
 impl MailboxService {
+    /// Sets the cap on `status_cache` entries (default 4,096).
+    pub fn set_status_cache_max(&mut self, max_entries: usize) {
+        self.status_cache_max = max_entries.max(64);
+    }
+
+    /// Attaches the shared memory guardrail.
+    pub fn set_guard(&mut self, guard: Arc<crate::guardrails::MemoryGuard>) {
+        self.guard = Some(guard);
+    }
+
+    fn should_shed_mesh(&self) -> bool {
+        self.guard
+            .as_ref()
+            .is_some_and(|g| g.should_shed(crate::guardrails::ShedFeature::PresenceMesh))
+    }
+
     /// Cumulative redb write commits and rolling per-second rate.
     pub fn fsync_stats(&self) -> (u64, f64) {
         self.db.fsync_stats()
@@ -744,6 +769,8 @@ impl MailboxService {
             beats: Mutex::new(Default::default()),
             penalty: Mutex::new(Default::default()),
             status_cache: Mutex::new(std::collections::HashMap::new()),
+            status_cache_max: 4096,
+            guard: None,
             full_warned_ms: std::sync::atomic::AtomicI64::new(0),
         })
     }
@@ -1017,7 +1044,7 @@ impl MailboxService {
                     None => ask.push((i, key, a.clone())),
                 }
             }
-            if !ask.is_empty() {
+            if !ask.is_empty() && !self.should_shed_mesh() {
                 let frames: Vec<_> = ask.iter().map(|(_, _, a)| a.clone()).collect();
                 let got = mesh.status(&frames).await;
                 let mut c = self.status_cache.lock().unwrap_or_else(|p| p.into_inner());
@@ -1035,7 +1062,7 @@ impl MailboxService {
                             },
                             PersonState::best,
                         );
-                    if c.len() < 100_000 {
+                    if c.len() < self.status_cache_max {
                         c.insert(key, (now, v.clone()));
                     }
                     answers[i] = PersonState::best(answers[i].clone(), v);
@@ -1133,7 +1160,9 @@ impl MailboxService {
             return local;
         };
         let mut all = devices;
-        all.extend(mesh.lookup(&tag, at_ms, pass_pub, sig).await);
+        if !self.should_shed_mesh() {
+            all.extend(mesh.lookup(&tag, at_ms, pass_pub, sig).await);
+        }
         let _ = mailbox;
         serde_json::to_value(MailboxFrame::Seen {
             mailbox: tag,
@@ -1532,6 +1561,7 @@ struct SessionCtx<'a> {
     stickers: Option<&'a crate::stickers::StickerService>,
     admin: Option<&'a crate::admin::AdminService>,
     session_tracker: &'a Arc<crate::subsystem_stats::SessionTracker>,
+    guard: &'a Arc<crate::guardrails::MemoryGuard>,
     /// Where the client connected from, when the relay knows (trusted front).
     client_ip: Option<std::net::IpAddr>,
 }
@@ -1745,24 +1775,32 @@ async fn serve_session(
                     && version >= proto::MAILBOX_VERSION
                     && crate::stickers::StickerFrame::parse(&v).is_some() =>
             {
-                let f = crate::stickers::StickerFrame::parse(&v).unwrap_or_else(|| unreachable!());
-                ctx.stickers
-                    .unwrap_or_else(|| unreachable!())
-                    .handle(f, &sticker_roots)
+                if ctx.guard.should_shed(crate::guardrails::ShedFeature::Stickers) {
+                    err("overloaded", "relay busy")
+                } else {
+                    let f = crate::stickers::StickerFrame::parse(&v).unwrap_or_else(|| unreachable!());
+                    ctx.stickers
+                        .unwrap_or_else(|| unreachable!())
+                        .handle(f, &sticker_roots)
+                }
             }
             Err(_)
                 if ctx.shake.is_some()
                     && version >= proto::MAILBOX_VERSION
                     && matches!(v.get("t").and_then(|t| t.as_str()), Some("shake" | "shake_wait")) =>
             {
-                shake_frame(
-                    ctx.shake.unwrap_or_else(|| unreachable!()),
-                    ctx,
-                    &sender,
-                    &challenge,
-                    &v,
-                )
-                .await
+                if ctx.guard.should_shed(crate::guardrails::ShedFeature::Shake) {
+                    err("overloaded", "relay busy")
+                } else {
+                    shake_frame(
+                        ctx.shake.unwrap_or_else(|| unreachable!()),
+                        ctx,
+                        &sender,
+                        &challenge,
+                        &v,
+                    )
+                    .await
+                }
             }
             Err(_)
                 if ctx.rendezvous.is_some()
@@ -1851,9 +1889,16 @@ async fn serve_session(
                         envelopes,
                         passes,
                         intros,
-                    } => serde_json::to_value(MailboxFrame::PutResult {
-                        items: mb.put(envelopes, passes, intros, &sender, level, traced),
-                    })?,
+                    } => {
+                        let est_bytes: usize = envelopes.len().saturating_mul(1024);
+                        if let Some(_permit) = ctx.guard.try_reserve_inflight(est_bytes) {
+                            serde_json::to_value(MailboxFrame::PutResult {
+                                items: mb.put(envelopes, passes, intros, &sender, level, traced),
+                            })?
+                        } else {
+                            err("overloaded", "relay busy")
+                        }
+                    }
                     f @ (MailboxFrame::IntroTicket { .. }
                     | MailboxFrame::IntroOpen { .. }
                     | MailboxFrame::IntroRelease { .. }
