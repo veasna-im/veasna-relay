@@ -244,6 +244,16 @@ pub struct EndpointSection {
     /// A session without a frame for this long is closed (seconds, at least 30).
     #[serde(default = "default_idle_secs")]
     pub idle_timeout_secs: u64,
+    /// Opt-in (Phase 1.10): include `"load": 0 | 1 | 2` (`0` normal, `1` elevated, `2` critical)
+    /// in `Welcome` frames so clients can prefer less loaded relays. `false` (default) omits it.
+    #[serde(default)]
+    pub advertise_load_hint: bool,
+    /// Opt-in (Phase 1.10): when under `Critical` memory pressure, answer new or unregistered
+    /// (`Tier2`) `Hello` frames with `{"t":"error","code":"busy","retry_ms":...,"try":[...]}`
+    /// listing alternative relays strictly from the signed relay list. Already-connected
+    /// registered (`Tier0`/`Tier1`) sessions are never refused. `false` (default) disables it.
+    #[serde(default)]
+    pub redirect_unregistered_when_busy: bool,
     /// Opt-in: tighten idle session timeouts by session tier (`tier0_idle_timeout_secs` for
     /// listed/registered sessions, `tier2_idle_timeout_secs` for unregistered sessions) and
     /// shorten them further under elevated/critical memory pressure. `false` (default) uses
@@ -770,6 +780,8 @@ impl Default for EndpointSection {
             public_url: None,
             max_sessions: default_max_sessions(),
             idle_timeout_secs: default_idle_secs(),
+            advertise_load_hint: false,
+            redirect_unregistered_when_busy: false,
             adaptive_idle_timeouts: false,
             tier0_idle_timeout_secs: default_tier0_idle_secs(),
             tier2_idle_timeout_secs: default_tier2_idle_secs(),

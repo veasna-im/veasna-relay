@@ -104,8 +104,10 @@ async fn keepalive_session_through_the_relay() {
             ping_secs,
             idle_secs,
             challenge,
+            load,
         } => {
             assert!(challenge.is_none(), "version 1 gets no challenge");
+            assert!(load.is_none(), "load hint is omitted when disabled");
             assert_eq!(*v, 1);
             assert_eq!(features, &vec!["keepalive".to_string()]);
             assert_eq!(*ping_secs, PING_SECS);
