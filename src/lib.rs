@@ -11,6 +11,7 @@ pub mod endpoint;
 pub mod files;
 pub mod front;
 pub mod guardrails;
+pub mod handshake_guard;
 pub mod health;
 pub mod mailbox_db;
 pub mod presence_mesh;
