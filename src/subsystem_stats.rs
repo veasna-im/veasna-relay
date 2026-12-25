@@ -248,6 +248,10 @@ pub struct FilesMemStats {
     pub bytes: u64,
 }
 
+/// Per-subsystem map entry counts and approximate heap byte estimates.
+///
+/// All `estimated_bytes` fields are rough in-memory estimates for trend tracking
+/// (not exact allocator accounting; compare with `process.rss_bytes`).
 #[derive(Debug, Default, Clone, Serialize)]
 pub struct SubsystemStats {
     pub access: AccessMemStats,

@@ -9,7 +9,7 @@ use std::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use serde::Serialize;
@@ -76,11 +76,16 @@ struct Rings {
     peak_connections: usize,
 }
 
+/// How long a per-subsystem memory snapshot is cached so rapid `/stats` or admin refreshes
+/// cannot repeatedly lock and walk large tables (such as the reputation ledger).
+const SUBSYSTEM_CACHE_TTL: Duration = Duration::from_secs(30);
+
 /// The relay's stats.
 pub struct StatsHub {
     started_ms: i64,
     sources: OnceLock<Sources>,
     rings: Mutex<Rings>,
+    subsystem_cache: Mutex<Option<(Instant, SubsystemStats)>>,
     /// Admin frames answered (all admins together).
     pub admin_requests: AtomicU64,
 }
@@ -161,6 +166,7 @@ impl StatsHub {
             started_ms: now_ms(),
             sources: OnceLock::new(),
             rings: Mutex::new(Rings::default()),
+            subsystem_cache: Mutex::new(None),
             admin_requests: AtomicU64::new(0),
         }
     }
@@ -336,22 +342,7 @@ impl StatsHub {
             fsyncs_total,
             fsyncs_per_sec,
         };
-        let mut subsystems = SubsystemStats {
-            access: s.access.mem_stats(),
-            mailbox: s.mailbox.as_ref().map(|m| m.mem_stats()),
-            shake: s.shake.as_ref().map(|x| x.mem_stats()),
-            rendezvous: s.rendezvous.as_ref().map(|x| x.mem_stats()),
-            reputation: s.reputation.as_ref().map(|x| x.mem_stats()),
-            stickers: s.stickers.as_ref().map(|x| x.mem_stats()),
-            presence_mesh: s
-                .mailbox
-                .as_ref()
-                .and_then(|m| m.mesh.as_ref())
-                .map(|m| m.mem_stats()),
-            files: s.files.as_ref().map(|f| f.mem_stats()),
-            total_estimated_bytes: 0,
-        };
-        subsystems.compute_total();
+        let subsystems = self.subsystems_snapshot(s);
         Some(StatsNow {
             version: env!("CARGO_PKG_VERSION"),
             started_ms: self.started_ms,
@@ -387,6 +378,38 @@ impl StatsHub {
             }),
             admin_requests: self.admin_requests.load(Ordering::Relaxed),
         })
+    }
+
+    /// Returns the cached per-subsystem memory snapshot, refreshing at most once per
+    /// [`SUBSYSTEM_CACHE_TTL`].
+    fn subsystems_snapshot(&self, s: &Sources) -> SubsystemStats {
+        let now = Instant::now();
+        {
+            let cache = self.subsystem_cache.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some((at, snap)) = cache.as_ref()
+                && now.duration_since(*at) < SUBSYSTEM_CACHE_TTL
+            {
+                return snap.clone();
+            }
+        }
+        let mut subsystems = SubsystemStats {
+            access: s.access.mem_stats(),
+            mailbox: s.mailbox.as_ref().map(|m| m.mem_stats()),
+            shake: s.shake.as_ref().map(|x| x.mem_stats()),
+            rendezvous: s.rendezvous.as_ref().map(|x| x.mem_stats()),
+            reputation: s.reputation.as_ref().map(|x| x.mem_stats()),
+            stickers: s.stickers.as_ref().map(|x| x.mem_stats()),
+            presence_mesh: s
+                .mailbox
+                .as_ref()
+                .and_then(|m| m.mesh.as_ref())
+                .map(|m| m.mem_stats()),
+            files: s.files.as_ref().map(|f| f.mem_stats()),
+            total_estimated_bytes: 0,
+        };
+        subsystems.compute_total();
+        *self.subsystem_cache.lock().unwrap_or_else(|p| p.into_inner()) = Some((now, subsystems.clone()));
+        subsystems
     }
 
     /// The most devices online at once over the day and month histories, counting `now` too.
