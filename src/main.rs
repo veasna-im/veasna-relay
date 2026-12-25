@@ -11,6 +11,9 @@ use clap::{Parser, Subcommand};
 use tracing_subscriber::{EnvFilter, prelude::*};
 use veasna_relay::{Config, access::parse_endpoint_id, server};
 
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 /// A small, access-controlled iroh relay for Veasna apps and agents.
 #[derive(Parser, Debug)]
 #[command(version, about)]
@@ -177,6 +180,7 @@ fn run(cli: Cli) -> Result<()> {
             let cfg = load_config(&cli)?;
             raise_open_files_limit();
             let rt = tokio::runtime::Builder::new_multi_thread()
+                .max_blocking_threads(cfg.limits.max_blocking_threads.clamp(2, 64))
                 .enable_all()
                 .build()
                 .context("tokio runtime")?;

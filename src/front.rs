@@ -56,6 +56,8 @@ struct Routes {
     upstream: SocketAddr,
     pkarr: Option<Arc<str>>,
     stickers: Option<Arc<crate::stickers::StickerService>>,
+    guard: Arc<crate::guardrails::MemoryGuard>,
+    tls_buffer_limit_bytes: Option<usize>,
 }
 
 /// `/pkarr` and everything below it.
@@ -213,13 +215,18 @@ pub async fn spawn(
     store: Arc<FileStore>,
     tls: Option<(FrontTls, Option<JoinHandle<()>>)>,
     stickers: Option<Arc<crate::stickers::StickerService>>,
+    guard: Arc<crate::guardrails::MemoryGuard>,
 ) -> Result<FrontHandle> {
     let mut tasks = Vec::new();
+    let tls_buffer_limit_bytes =
+        (cfg.limits.tls_buffer_limit_kib > 0).then(|| cfg.limits.tls_buffer_limit_kib.saturating_mul(1024));
     let routes = Routes {
         store,
         upstream,
         pkarr: cfg.files.pkarr_upstream.as_deref().map(Arc::from),
         stickers,
+        guard,
+        tls_buffer_limit_bytes,
     };
 
     match (&cfg.tls, tls) {
@@ -327,15 +334,18 @@ async fn run_tls_loop(listener: TcpListener, tls: FrontTls, routes: Routes) {
         tokio::spawn(async move {
             // A client that connects and then says nothing (or stops mid-handshake) must not hold
             // its socket for ever (veasna-relay#43): give up after TLS_HANDSHAKE_TIMEOUT.
-            let tls_stream = match tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, accept_tls(&tls, stream)).await
-            {
-                Ok(Some(s)) => s,
-                Ok(None) => return,
-                Err(_) => {
-                    tracing::debug!("front TLS handshake timed out");
-                    return;
-                }
-            };
+            let mut tls_stream =
+                match tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, accept_tls(&tls, stream)).await {
+                    Ok(Some(s)) => s,
+                    Ok(None) => return,
+                    Err(_) => {
+                        tracing::debug!("front TLS handshake timed out");
+                        return;
+                    }
+                };
+            if let Some(limit) = routes.tls_buffer_limit_bytes {
+                tls_stream.get_mut().1.set_buffer_limit(Some(limit));
+            }
             serve_io(tls_stream, routes, peer).await;
         });
     }
@@ -381,6 +391,13 @@ where
         async move {
             let path = req.uri().path();
             if files::is_discovery_path(path) {
+                if path != files::CAPS_PATH && routes.guard.should_shed(crate::guardrails::ShedFeature::Files)
+                {
+                    return Ok::<_, Infallible>(plain_response(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "relay busy\n",
+                    ));
+                }
                 Ok::<_, Infallible>(full_body(files::respond(&routes.store, &req)))
             } else if path.starts_with("/stickers/") {
                 Ok::<_, Infallible>(with_cors(full_body(sticker_response(
