@@ -857,11 +857,14 @@ pub struct LimitsSection {
     /// Maximum accepted front connections per source IP per 10 s before TLS (0 = off).
     #[serde(default)]
     pub handshake_per_ip_per_10s: u32,
-    /// Maximum accepted front connections per `/24` (IPv4) or `/48` (IPv6) per 10 s before TLS (0 = off).
+    /// Maximum accepted front connections per `/24` (IPv4) or `/48` (IPv6) per 10 s before TLS
+    /// (default 0 = off). Do not set this low on public relays serving CGNAT mobile carriers.
     #[serde(default)]
     pub handshake_per_subnet_per_10s: u32,
-    /// Maximum concurrent in-flight TLS handshakes on the HTTPS front (default 128; 0 = unlimited).
-    #[serde(default = "default_max_inflight_handshakes")]
+    /// Maximum concurrent in-flight TLS handshakes on the HTTPS front (default 0 = off;
+    /// when enabled, each source IP is also capped at 8 concurrent handshakes so one IP
+    /// cannot monopolize the pool).
+    #[serde(default)]
     pub max_inflight_handshakes: usize,
     /// TLS handshake deadline on the HTTPS front, in seconds (default 10; lower to 5 on small relays).
     #[serde(default = "default_tls_handshake_timeout_secs")]
@@ -879,7 +882,7 @@ impl Default for LimitsSection {
             key_cache_capacity: default_key_cache(),
             handshake_per_ip_per_10s: 0,
             handshake_per_subnet_per_10s: 0,
-            max_inflight_handshakes: default_max_inflight_handshakes(),
+            max_inflight_handshakes: 0,
             tls_handshake_timeout_secs: default_tls_handshake_timeout_secs(),
             tls_session_tickets: true,
         }
@@ -894,9 +897,6 @@ fn default_rx_burst() -> u32 {
 }
 fn default_key_cache() -> usize {
     4096
-}
-fn default_max_inflight_handshakes() -> usize {
-    128
 }
 fn default_tls_handshake_timeout_secs() -> u64 {
     10
