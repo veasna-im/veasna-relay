@@ -191,6 +191,12 @@ pub async fn start(cfg: &Config) -> Result<RunningRelay> {
 
     let stats = Arc::new(crate::stats::StatsHub::new());
     let triggers = crate::admin::ReloadTriggers::default();
+    let handshake_guard = crate::handshake_guard::HandshakeGuard::new(
+        cfg.limits.handshake_per_ip_per_10s,
+        cfg.limits.handshake_per_subnet_per_10s,
+        cfg.limits.max_inflight_handshakes,
+        cfg.limits.tls_handshake_timeout_secs,
+    );
 
     // P2P sticker packs: written over the endpoint's mailbox sessions, read over the front's HTTPS.
     let stickers = if cfg.endpoint.enabled && cfg.endpoint.mailbox.enabled && cfg.endpoint.stickers.enabled {
@@ -208,7 +214,7 @@ pub async fn start(cfg: &Config) -> Result<RunningRelay> {
         let (store, file_reloader) = files::init_and_spawn(&cfg.files, triggers.files.clone());
         file_store = Some(store.clone());
         let front_tls = match &cfg.tls {
-            Some(t) => Some(front::build_front_tls(t).await?),
+            Some(t) => Some(front::build_front_tls(t, cfg.limits.tls_session_tickets).await?),
             None => None,
         };
         let quic_tls_from_front = front_tls.as_ref().map(|(ft, _)| (*ft.server_config).clone());
@@ -219,7 +225,16 @@ pub async fn start(cfg: &Config) -> Result<RunningRelay> {
         let upstream = server
             .http_addr()
             .ok_or_else(|| anyhow!("inner relay did not bind an HTTP address"))?;
-        let front = front::spawn(cfg, upstream, store, front_tls, stickers.clone(), guard.clone()).await?;
+        let front = front::spawn(
+            cfg,
+            upstream,
+            store,
+            front_tls,
+            stickers.clone(),
+            guard.clone(),
+            handshake_guard.clone(),
+        )
+        .await?;
         (server, Some(front), file_reloader)
     } else {
         let server_config = build_server_config(cfg, access.clone()).await?;
@@ -308,6 +323,7 @@ pub async fn start(cfg: &Config) -> Result<RunningRelay> {
         stickers: endpoint.as_ref().and_then(|e| e.stickers.clone()),
         files: file_store.clone(),
         guard: Some(guard.clone()),
+        handshake_guard: Some(handshake_guard.clone()),
         features: endpoint.as_ref().map(|e| e.features()).unwrap_or_default(),
         tls: cfg.tls.is_some(),
         quic: server.quic_addr().is_some(),
