@@ -91,6 +91,8 @@ pub type OldStampEntry = (i64, Vec<TransitStamp>);
 /// `None` values represent deletions.
 #[derive(Debug, Clone, Default)]
 pub struct StoreDelta {
+    /// This is the whole store: records it doesn't list were deleted.
+    pub full: bool,
     /// `None` deletes both the mailbox row and all of its `pq_keys`.
     pub boxes: Vec<(String, Option<MailboxMeta>)>,
     /// Newly pinned `(mailbox_tag, device_sign_hex, pq_key_hex)` entries.
@@ -106,7 +108,8 @@ pub struct StoreDelta {
 
 impl StoreDelta {
     pub fn is_empty(&self) -> bool {
-        self.boxes.is_empty()
+        !self.full
+            && self.boxes.is_empty()
             && self.pq_keys.is_empty()
             && self.mail.is_empty()
             && self.old_stamps.is_empty()

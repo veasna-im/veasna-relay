@@ -18,6 +18,8 @@ use veasna_mailbox::{
 };
 
 const SCHEMA_VERSION: u32 = 1;
+/// Page cache. The store itself is in memory, so reads after start are rare (redb's default is 1 GiB).
+const CACHE_BYTES: usize = 16 * 1024 * 1024;
 
 const MAILBOXES: TableDefinition<&str, &[u8]> = TableDefinition::new("mailboxes");
 const PQ_KEYS: TableDefinition<(&str, &str), &[u8]> = TableDefinition::new("pq_keys");
@@ -56,7 +58,10 @@ impl MailboxDb {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).with_context(|| format!("create dir {}", dir.display()))?;
         }
-        let db = Database::create(&path).with_context(|| format!("open mailbox db {}", path.display()))?;
+        let db = Database::builder()
+            .set_cache_size(CACHE_BYTES)
+            .create(&path)
+            .with_context(|| format!("open mailbox db {}", path.display()))?;
         let handle = MailboxDb { db, path };
         if handle.is_initialized()? {
             let store = handle.load_all(limits)?;
@@ -79,31 +84,16 @@ impl MailboxDb {
     }
 
     fn init_or_migrate(&self, state_file: &Path, limits: Limits) -> Result<Mailboxes> {
-        let legacy = if state_file != self.path && state_file.exists() {
-            match std::fs::read(state_file) {
-                Ok(bytes) => match Mailboxes::restore(&bytes, limits.clone()) {
-                    Some(m) => Some(m),
-                    None => {
-                        tracing::warn!(
-                            path = %state_file.display(),
-                            "mailbox: legacy snapshot could not be parsed; starting empty db"
-                        );
-                        None
-                    }
-                },
-                Err(e) => {
-                    tracing::warn!(
-                        path = %state_file.display(),
-                        "mailbox: cannot read legacy snapshot ({e}); starting empty db"
-                    );
-                    None
-                }
-            }
+        // An unreadable snapshot is an error, never an empty store: the envelopes on disk that an
+        // empty index doesn't know would be deleted.
+        let store = if state_file != self.path && state_file.exists() {
+            let bytes = std::fs::read(state_file)
+                .with_context(|| format!("read mailbox snapshot {}", state_file.display()))?;
+            Mailboxes::restore(&bytes, limits)
+                .with_context(|| format!("mailbox snapshot {} is damaged", state_file.display()))?
         } else {
-            None
+            Mailboxes::new(limits)
         };
-
-        let store = legacy.unwrap_or_else(|| Mailboxes::new(limits));
         let full = store.export_full();
         let wtx = self.db.begin_write()?;
         init_tables(&wtx)?;
@@ -141,6 +131,9 @@ impl MailboxDb {
             return Ok(());
         }
         let wtx = self.db.begin_write()?;
+        if delta.full {
+            clear_tables(&wtx)?;
+        }
         apply_delta(&wtx, delta)?;
         wtx.commit()?;
         Ok(())
@@ -169,6 +162,19 @@ fn init_tables(wtx: &WriteTransaction) -> Result<()> {
     let _ = wtx.open_table(USED_TICKETS)?;
     let _ = wtx.open_table(META)?;
     Ok(())
+}
+
+/// Empties the data tables before a full export, so rows deleted in memory don't come back.
+fn clear_tables(wtx: &WriteTransaction) -> Result<()> {
+    wtx.delete_table(MAILBOXES)?;
+    wtx.delete_table(PQ_KEYS)?;
+    wtx.delete_table(MAIL)?;
+    wtx.delete_table(OLD_STAMPS)?;
+    wtx.delete_table(COUNTERS)?;
+    wtx.delete_table(TICKETS)?;
+    wtx.delete_table(INTROS_WAITING)?;
+    wtx.delete_table(USED_TICKETS)?;
+    init_tables(wtx)
 }
 
 fn apply_delta(wtx: &WriteTransaction, delta: &StoreDelta) -> Result<()> {
@@ -572,5 +578,44 @@ mod tests {
         let (_db2, loaded) = MailboxDb::open(&state_file, Limits::default()).unwrap();
         assert_eq!(loaded.mailbox_count(), 100);
         assert_eq!(loaded.mailbox(&first_tag).unwrap().last_online_ms, now + 60_000);
+    }
+
+    #[test]
+    fn full_save_after_a_failed_commit_keeps_deletions() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_file = dir.path().join("mailbox.json");
+        let now = 1_700_000_000_000i64;
+        let (db, mut store) = MailboxDb::open(&state_file, Limits::default()).unwrap();
+        let gone = make_cert([1u8; 32], [11u8; 32], now);
+        let kept = make_cert([2u8; 32], [22u8; 32], now);
+        let gone = store
+            .register_pq(&gone, Some(&fake_pq_key(1)), None, false, now)
+            .unwrap();
+        let kept = store
+            .register_pq(&kept, Some(&fake_pq_key(2)), None, false, now)
+            .unwrap();
+        db.apply(&store.take_delta()).unwrap();
+
+        // The commit that would have deleted the row fails: its delta is lost.
+        assert!(store.drop_mailbox(&gone.mailbox_hex));
+        let _lost = store.take_delta();
+        store.mark_all_dirty();
+        db.apply(&store.take_delta()).unwrap();
+        drop(db);
+
+        let (_db, loaded) = MailboxDb::open(&state_file, Limits::default()).unwrap();
+        assert!(loaded.mailbox(&gone.mailbox_hex).is_none());
+        assert_eq!(loaded.mailbox(&kept.mailbox_hex).unwrap().pq_keys.len(), 1);
+    }
+
+    #[test]
+    fn damaged_snapshot_is_an_error_and_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_file = dir.path().join("mailbox.json");
+        std::fs::write(&state_file, b"{ not a snapshot").unwrap();
+        assert!(MailboxDb::open(&state_file, Limits::default()).is_err());
+        // Still an error on the next start, with the file untouched.
+        assert!(MailboxDb::open(&state_file, Limits::default()).is_err());
+        assert_eq!(std::fs::read(&state_file).unwrap(), b"{ not a snapshot");
     }
 }

@@ -15,7 +15,7 @@
 
 use std::{
     collections::HashSet,
-    path::{Path, PathBuf},
+    path::Path,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -367,7 +367,7 @@ pub async fn spawn(
             &key,
             cfg.public_url.as_deref().unwrap_or_default(),
             &cfg.presence.peers,
-        );
+        )?;
         m.trace = crate::trace::Trace::open(&cfg.trace, &hex(key.public().as_bytes()));
         Some(Arc::new(m))
     } else {
@@ -556,8 +556,7 @@ pub struct MailboxService {
     signer: SeedSigner,
     relay_id: [u8; 32],
     pub assist: bool,
-    state_file: PathBuf,
-    db: Option<Arc<crate::mailbox_db::MailboxDb>>,
+    db: crate::mailbox_db::MailboxDb,
     save_lock: Mutex<()>,
     /// This relay's public URL (answers name it as `relay` for devices online here).
     public_url: String,
@@ -623,32 +622,28 @@ impl MailCounters {
 
 impl MailboxService {
     /// Opens the store from its snapshot (or empty). Stamps are signed with the endpoint's key.
-    pub fn open(cfg: &crate::config::MailboxSection, key: &SecretKey) -> Self {
+    pub fn open(cfg: &crate::config::MailboxSection, key: &SecretKey) -> Result<Self> {
         Self::open_with(cfg, key, "", &[])
     }
 
     /// [`Self::open`] with this relay's public URL and its presence peers (`presence_mesh`).
+    ///
+    /// Fails when the database can't be opened (another relay still has it, a damaged file).
+    /// Going on with an empty index would make `with_spool` delete every envelope on disk.
     pub fn open_with(
         cfg: &crate::config::MailboxSection,
         key: &SecretKey,
         public_url: &str,
         presence_peers: &[String],
-    ) -> Self {
+    ) -> Result<Self> {
         let limits = cfg.limits();
-        let (db, mut store) = match crate::mailbox_db::MailboxDb::open(&cfg.state_file, limits.clone()) {
-            Ok((db, store)) => (Some(Arc::new(db)), store),
-            Err(e) => {
-                tracing::warn!(
-                    path = %cfg.state_file.display(),
-                    "mailbox: cannot open redb ({e}); falling back to legacy snapshot"
-                );
-                let store = std::fs::read(&cfg.state_file)
-                    .ok()
-                    .and_then(|b| Mailboxes::restore(&b, limits.clone()))
-                    .unwrap_or_else(|| Mailboxes::new(limits));
-                (None, store)
-            }
-        };
+        let (db, mut store) =
+            crate::mailbox_db::MailboxDb::open(&cfg.state_file, limits).with_context(|| {
+                format!(
+                    "mailbox: cannot open the database for {}; not starting, so no mail is lost",
+                    cfg.state_file.display()
+                )
+            })?;
         store.intro_issuers = cfg.intro_issuers.iter().filter_map(|k| mhex::key32(k)).collect();
         // Envelopes on disk, only their index in memory (nokor-im/nokor#236).
         match store.with_spool(cfg.mail_dir()) {
@@ -661,17 +656,13 @@ impl MailboxService {
                 cfg.mail_dir().display()
             ),
         }
-        if let Some(ref db) = db {
-            let delta = store.take_delta();
-            if !delta.is_empty()
-                && let Err(e) = db.apply(&delta)
-            {
-                tracing::warn!(
-                    "mailbox: failed to persist spool updates to {}: {e}",
-                    db.path().display()
-                );
-                store.mark_all_dirty();
-            }
+        let delta = store.take_delta();
+        if let Err(e) = db.apply(&delta) {
+            tracing::warn!(
+                "mailbox: failed to persist spool updates to {}: {e}",
+                db.path().display()
+            );
+            store.mark_all_dirty();
         }
         tracing::info!(
             mailboxes = store.mailbox_count(),
@@ -680,14 +671,13 @@ impl MailboxService {
             "mailbox on"
         );
         let mesh = crate::presence_mesh::PresenceMesh::new(presence_peers, key);
-        MailboxService {
+        Ok(MailboxService {
             store: Mutex::new(store),
             presence: Mutex::new(Presence::new()),
             new_mail: Notify::new(),
             signer: SeedSigner(key.to_bytes()),
             relay_id: *key.public().as_bytes(),
             assist: cfg.assist,
-            state_file: cfg.state_file.clone(),
             db,
             save_lock: Mutex::new(()),
             public_url: public_url.to_string(),
@@ -699,7 +689,7 @@ impl MailboxService {
             penalty: Mutex::new(Default::default()),
             status_cache: Mutex::new(std::collections::HashMap::new()),
             full_warned_ms: std::sync::atomic::AtomicI64::new(0),
-        }
+        })
     }
 
     /// Sets a registered owner's reputation level (their mailbox's limits follow it).
@@ -1132,47 +1122,19 @@ impl MailboxService {
     }
 
     /// Persists only changed mailbox records to `redb` without holding the store lock during disk
-    /// I/O (veasna-relay#60). Falls back to writing the legacy JSON snapshot only if `redb` could
-    /// not be opened.
+    /// I/O (veasna-relay#60).
     pub fn save(&self) {
         let _guard = self.save_lock.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(ref db) = self.db {
-            let delta = {
-                let mut s = self.lock();
-                if !s.is_dirty() {
-                    return;
-                }
-                s.take_delta()
-            };
-            if delta.is_empty() {
+        let delta = {
+            let mut s = self.lock();
+            if !s.is_dirty() {
                 return;
             }
-            if let Err(e) = db.apply(&delta) {
-                tracing::warn!("cannot save {}: {e}", db.path().display());
-                self.lock().mark_all_dirty();
-            }
-            return;
-        }
-        let mut s = self.lock();
-        if !s.is_dirty() {
-            return;
-        }
-        let tmp = self.state_file.with_extension("json.tmp");
-        if let Some(dir) = self.state_file.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let r = std::fs::File::create(&tmp)
-            .and_then(|f| {
-                let mut w = std::io::BufWriter::with_capacity(256 * 1024, f);
-                s.write_snapshot(&mut w).map_err(std::io::Error::other)?;
-                use std::io::Write as _;
-                w.flush()?;
-                w.into_inner().map(drop).map_err(|e| e.into_error())
-            })
-            .and_then(|_| std::fs::rename(&tmp, &self.state_file));
-        drop(s);
-        if let Err(e) = r {
-            tracing::warn!("cannot save {}: {e}", self.state_file.display());
+            s.take_delta()
+        };
+        if let Err(e) = self.db.apply(&delta) {
+            tracing::warn!("cannot save {}: {e}", self.db.path().display());
+            self.lock().mark_all_dirty();
         }
     }
 
