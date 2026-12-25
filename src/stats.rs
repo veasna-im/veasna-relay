@@ -20,6 +20,7 @@ use crate::{
     access::RelayAccess,
     endpoint::MailboxService,
     files::FileStore,
+    guardrails::{GuardrailsStats, MemoryGuard},
     handshake_guard::{HandshakeGuard, HandshakeGuardStats},
     reload::ReloadStats,
     rendezvous::Rendezvous,
@@ -49,6 +50,7 @@ pub struct Sources {
     pub reputation: Option<Arc<RepService>>,
     pub stickers: Option<Arc<StickerService>>,
     pub files: Option<Arc<FileStore>>,
+    pub guard: Option<Arc<MemoryGuard>>,
     pub handshake_guard: Option<Arc<HandshakeGuard>>,
     pub features: Vec<String>,
     pub tls: bool,
@@ -120,6 +122,8 @@ pub struct StatsNow {
     pub rates: ActivityRates,
     pub subsystems: SubsystemStats,
     pub process: ProcessStats,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub guardrails: Option<GuardrailsStats>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub handshake_guard: Option<HandshakeGuardStats>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -365,6 +369,7 @@ impl StatsHub {
             rates,
             subsystems,
             process: ProcessStats::capture(),
+            guardrails: s.guard.as_ref().map(|g| g.stats()),
             handshake_guard: s.handshake_guard.as_ref().map(|g| g.stats()),
             mailbox: s.mailbox.as_ref().map(|m| {
                 let online_devices = m.online_devices();

@@ -854,6 +854,31 @@ pub struct LimitsSection {
     /// Size of the endpoint-key cache.
     #[serde(default = "default_key_cache")]
     pub key_cache_capacity: usize,
+    /// Maximum Tokio blocking worker threads (clamped to 2..=64; default 8 instead of Tokio's 512).
+    /// Used by `redb` mailbox persistence, disk spool I/O, reputation/sticker snapshots, and cert reads.
+    #[serde(default = "default_max_blocking_threads")]
+    pub max_blocking_threads: usize,
+    /// When true, scale `max_connections`, `max_sessions`, and `status_cache_max_entries` down to
+    /// fit the cgroup (or soft) memory limit.
+    #[serde(default)]
+    pub auto_size_from_memory: bool,
+    /// When true, shed optional features under memory pressure (Elevated >= 70%, Critical >= 85%).
+    /// Off by default so rollout stays opt-in even inside cgroup-limited containers.
+    #[serde(default)]
+    pub shed_under_pressure: bool,
+    /// Optional explicit memory soft limit in MiB for auto-sizing and pressure shedding (0 = read cgroup).
+    #[serde(default)]
+    pub memory_soft_limit_mib: u64,
+    /// Global in-flight request byte budget in MiB (0 = unlimited).
+    #[serde(default)]
+    pub max_inflight_mib: usize,
+    /// Maximum entries kept in the presence `status_cache` map (default 100,000; auto-sized down
+    /// when `auto_size_from_memory = true`).
+    #[serde(default = "default_status_cache_max")]
+    pub status_cache_max_entries: usize,
+    /// Per-connection rustls buffer limit in KiB on the TLS front (default 16; 0 = rustls default).
+    #[serde(default = "default_tls_buffer_limit_kib")]
+    pub tls_buffer_limit_kib: usize,
     /// Maximum accepted front connections per source IP per 10 s before TLS (0 = off).
     #[serde(default)]
     pub handshake_per_ip_per_10s: u32,
@@ -880,6 +905,13 @@ impl Default for LimitsSection {
             client_rx_bytes_per_second: default_rx_bps(),
             client_rx_max_burst_bytes: default_rx_burst(),
             key_cache_capacity: default_key_cache(),
+            max_blocking_threads: default_max_blocking_threads(),
+            auto_size_from_memory: false,
+            shed_under_pressure: false,
+            memory_soft_limit_mib: 0,
+            max_inflight_mib: 0,
+            status_cache_max_entries: default_status_cache_max(),
+            tls_buffer_limit_kib: default_tls_buffer_limit_kib(),
             handshake_per_ip_per_10s: 0,
             handshake_per_subnet_per_10s: 0,
             max_inflight_handshakes: 0,
@@ -897,6 +929,15 @@ fn default_rx_burst() -> u32 {
 }
 fn default_key_cache() -> usize {
     4096
+}
+fn default_max_blocking_threads() -> usize {
+    8
+}
+fn default_status_cache_max() -> usize {
+    100_000
+}
+fn default_tls_buffer_limit_kib() -> usize {
+    16
 }
 fn default_tls_handshake_timeout_secs() -> u64 {
     10

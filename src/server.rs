@@ -155,11 +155,35 @@ pub async fn start(cfg: &Config) -> Result<RunningRelay> {
     let (list_cache, n) = initial_load(&source, &list, &reload_stats).await?;
     tracing::info!(mode = %cfg.access.mode, entries = n, "access list loaded");
 
+    let effective_caps = crate::guardrails::resolve_caps(
+        cfg.limits.auto_size_from_memory,
+        cfg.limits.memory_soft_limit_mib,
+        cfg.access.max_connections,
+        cfg.endpoint.max_sessions,
+    );
+    let guard = crate::guardrails::MemoryGuard::with_options(
+        effective_caps,
+        cfg.limits.shed_under_pressure,
+        cfg.limits.max_inflight_mib,
+        cfg.limits.status_cache_max_entries,
+    );
+    tracing::info!(
+        auto_sized = effective_caps.auto_sized,
+        shed_under_pressure = cfg.limits.shed_under_pressure,
+        memory_limit_bytes = ?effective_caps.memory_limit_bytes,
+        max_connections = effective_caps.max_connections,
+        max_sessions = effective_caps.max_sessions,
+        max_inflight_mib = cfg.limits.max_inflight_mib,
+        status_cache_max = guard.status_cache_max_entries(),
+        tls_buffer_limit_kib = cfg.limits.tls_buffer_limit_kib,
+        "relay guardrails configured"
+    );
+
     let access = Arc::new(RelayAccess::new(
         cfg.access.mode,
         list.clone(),
         ConnectionCaps {
-            max_total: cfg.access.max_connections,
+            max_total: effective_caps.max_connections,
             max_per_endpoint: cfg.access.max_connections_per_endpoint,
         },
     ));
@@ -207,6 +231,7 @@ pub async fn start(cfg: &Config) -> Result<RunningRelay> {
             store,
             front_tls,
             stickers.clone(),
+            guard.clone(),
             handshake_guard.clone(),
         )
         .await?;
@@ -252,6 +277,7 @@ pub async fn start(cfg: &Config) -> Result<RunningRelay> {
             stats.clone(),
             triggers.clone(),
             stickers.clone(),
+            guard.clone(),
         )
         .await?;
         if let (Some(store), Some(url)) = (&file_store, &cfg.endpoint.public_url) {
@@ -296,6 +322,7 @@ pub async fn start(cfg: &Config) -> Result<RunningRelay> {
         reputation: endpoint.as_ref().and_then(|e| e.reputation.clone()),
         stickers: endpoint.as_ref().and_then(|e| e.stickers.clone()),
         files: file_store.clone(),
+        guard: Some(guard.clone()),
         handshake_guard: Some(handshake_guard.clone()),
         features: endpoint.as_ref().map(|e| e.features()).unwrap_or_default(),
         tls: cfg.tls.is_some(),
