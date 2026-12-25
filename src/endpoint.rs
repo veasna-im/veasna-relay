@@ -449,7 +449,7 @@ pub async fn spawn(
         None
     };
     let ep = endpoint.clone();
-    let idle = Duration::from_secs(cfg.idle_timeout_secs.max(PING_SECS + 5));
+    let idle_policy = IdlePolicy::from_cfg(cfg);
     let max_sessions = guard.caps().max_sessions.max(1);
     let sessions = Arc::new(Semaphore::new(max_sessions));
     let sessions_out = sessions.clone();
@@ -499,6 +499,7 @@ pub async fn spawn(
                 let _session_guard = session_tracker.enter(tier);
                 let ctx = SessionCtx {
                     id,
+                    tier,
                     mailbox: mb.as_deref(),
                     rendezvous: rdv.as_deref(),
                     shake: shk.as_deref(),
@@ -509,7 +510,7 @@ pub async fn spawn(
                     guard: &guard,
                     client_ip: access.client_ip(&peer),
                 };
-                if let Err(e) = serve_session(&conn, idle, &ctx).await {
+                if let Err(e) = serve_session(&conn, idle_policy, &ctx).await {
                     tracing::debug!(endpoint = %peer.fmt_short(), "session ended: {e:#}");
                 }
                 if let Some(r) = &rdv {
@@ -1594,9 +1595,60 @@ fn err(code: &str, message: &str) -> serde_json::Value {
 }
 
 /// What a session works with.
+/// Minimum idle timeout for Tier 0/1 (listed or registered/delegated) sessions:
+/// `2 * PING_SECS + 10 s` (60 s) so one lost mobile ping never cuts a healthy session
+/// or triggers a reconnect storm under memory pressure.
+const REGISTERED_IDLE_FLOOR_SECS: u64 = PING_SECS * 2 + 10;
+
+#[derive(Debug, Clone, Copy)]
+struct IdlePolicy {
+    base: Duration,
+    adaptive: bool,
+    tier0: Duration,
+    tier2: Duration,
+}
+
+impl IdlePolicy {
+    fn from_cfg(cfg: &EndpointSection) -> Self {
+        let base = Duration::from_secs(cfg.idle_timeout_secs.max(PING_SECS + 5));
+        let tier0 = Duration::from_secs(cfg.tier0_idle_timeout_secs.max(REGISTERED_IDLE_FLOOR_SECS))
+            .min(base.max(Duration::from_secs(REGISTERED_IDLE_FLOOR_SECS)));
+        let tier2 = Duration::from_secs(cfg.tier2_idle_timeout_secs.max(5)).min(base);
+        Self {
+            base,
+            adaptive: cfg.adaptive_idle_timeouts,
+            tier0,
+            tier2,
+        }
+    }
+
+    fn effective(
+        &self,
+        tier: crate::subsystem_stats::SessionTier,
+        pressure: crate::guardrails::PressureLevel,
+    ) -> Duration {
+        use crate::{guardrails::PressureLevel, subsystem_stats::SessionTier};
+        if !self.adaptive {
+            return self.base;
+        }
+        match tier {
+            // Registered / listed sessions never tighten below REGISTERED_IDLE_FLOOR_SECS
+            // (60 s), even under memory pressure, to prevent reconnect storms.
+            SessionTier::Tier0 | SessionTier::Tier1 => self.tier0,
+            // Only unregistered Tier 2 sessions tighten aggressively under memory pressure.
+            SessionTier::Tier2 => match pressure {
+                PressureLevel::Normal => self.tier2,
+                PressureLevel::Elevated => Duration::from_secs((self.tier2.as_secs() / 2).max(5)),
+                PressureLevel::Critical => Duration::from_secs(5),
+            },
+        }
+    }
+}
+
 struct SessionCtx<'a> {
     /// Unique per session (rendezvous sides are bound to it).
     id: u64,
+    tier: crate::subsystem_stats::SessionTier,
     mailbox: Option<&'a MailboxService>,
     rendezvous: Option<&'a Rendezvous>,
     shake: Option<&'a crate::shake::ShakeHub>,
@@ -1708,11 +1760,12 @@ async fn shake_frame(
 
 async fn serve_session(
     conn: &iroh::endpoint::Connection,
-    idle: Duration,
+    idle_policy: IdlePolicy,
     ctx: &SessionCtx<'_>,
 ) -> Result<()> {
     let mailbox = ctx.mailbox;
-    let (mut send, mut recv) = tokio::time::timeout(idle, conn.accept_bi())
+    let open_idle = idle_policy.effective(ctx.tier, ctx.guard.pressure());
+    let (mut send, mut recv) = tokio::time::timeout(open_idle, conn.accept_bi())
         .await
         .context("no stream")??;
     let sender = hex(conn.remote_id().as_bytes());
@@ -1749,7 +1802,15 @@ async fn serve_session(
         } else {
             MAX_FRAME
         };
-        let v = match tokio::time::timeout(idle, read_value_max(&mut recv, max)).await {
+        let effective_tier = if ctx.tier == crate::subsystem_stats::SessionTier::Tier0 {
+            crate::subsystem_stats::SessionTier::Tier0
+        } else if !own.is_empty() || !delegated.is_empty() {
+            crate::subsystem_stats::SessionTier::Tier1
+        } else {
+            crate::subsystem_stats::SessionTier::Tier2
+        };
+        let read_idle = idle_policy.effective(effective_tier, ctx.guard.pressure());
+        let v = match tokio::time::timeout(read_idle, read_value_max(&mut recv, max)).await {
             Err(_) => bail!("idle"),
             Ok(r) => match r? {
                 Some(v) => v,
@@ -1792,7 +1853,9 @@ async fn serve_session(
                     v: version,
                     features: f,
                     ping_secs: PING_SECS,
-                    idle_secs: idle.as_secs(),
+                    idle_secs: idle_policy
+                        .effective(effective_tier, crate::guardrails::PressureLevel::Normal)
+                        .as_secs(),
                     challenge: (version >= proto::MAILBOX_VERSION).then(|| hex(&challenge)),
                 })?
             }
@@ -2223,5 +2286,57 @@ impl KeepAlive {
             );
         }
         Ok(serde_json::from_value(v)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{guardrails::PressureLevel, subsystem_stats::SessionTier};
+
+    #[test]
+    fn idle_policy_off_uses_flat_base_timeout() {
+        let cfg = EndpointSection::default();
+        let p = IdlePolicy::from_cfg(&cfg);
+        for tier in [SessionTier::Tier0, SessionTier::Tier1, SessionTier::Tier2] {
+            for level in [
+                PressureLevel::Normal,
+                PressureLevel::Elevated,
+                PressureLevel::Critical,
+            ] {
+                assert_eq!(p.effective(tier, level), Duration::from_secs(90));
+            }
+        }
+    }
+
+    #[test]
+    fn idle_policy_adaptive_scales_by_tier_and_pressure() {
+        let cfg = EndpointSection {
+            adaptive_idle_timeouts: true,
+            ..Default::default()
+        };
+        let p = IdlePolicy::from_cfg(&cfg);
+        // Registered / listed sessions stay at >= 60 s (2 * ping_secs + 10) at every pressure level.
+        for level in [
+            PressureLevel::Normal,
+            PressureLevel::Elevated,
+            PressureLevel::Critical,
+        ] {
+            assert_eq!(p.effective(SessionTier::Tier0, level), Duration::from_secs(60));
+            assert_eq!(p.effective(SessionTier::Tier1, level), Duration::from_secs(60));
+        }
+        // Only unregistered Tier 2 tightens under pressure.
+        assert_eq!(
+            p.effective(SessionTier::Tier2, PressureLevel::Normal),
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            p.effective(SessionTier::Tier2, PressureLevel::Elevated),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            p.effective(SessionTier::Tier2, PressureLevel::Critical),
+            Duration::from_secs(5)
+        );
     }
 }
