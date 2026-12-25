@@ -9,14 +9,24 @@ use std::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use serde::Serialize;
 use tokio::{sync::Semaphore, task::JoinHandle};
 use veasna_mailbox::admin::{History, StatsSample};
 
-use crate::{access::RelayAccess, endpoint::MailboxService, reload::ReloadStats};
+use crate::{
+    access::RelayAccess,
+    endpoint::MailboxService,
+    files::FileStore,
+    reload::ReloadStats,
+    rendezvous::Rendezvous,
+    reputation::RepService,
+    shake::ShakeHub,
+    stickers::StickerService,
+    subsystem_stats::{ActivityRates, ProcessStats, SessionTracker, SessionsByTier, SubsystemStats},
+};
 
 /// Minute samples kept (24 hours).
 pub const DAY_SAMPLES: usize = 24 * 60;
@@ -32,6 +42,12 @@ pub struct Sources {
     pub mailbox: Option<Arc<MailboxService>>,
     /// Sessions on the relay's endpoint: the semaphore and its size.
     pub sessions: Option<(Arc<Semaphore>, usize)>,
+    pub session_tracker: Option<Arc<SessionTracker>>,
+    pub shake: Option<Arc<ShakeHub>>,
+    pub rendezvous: Option<Arc<Rendezvous>>,
+    pub reputation: Option<Arc<RepService>>,
+    pub stickers: Option<Arc<StickerService>>,
+    pub files: Option<Arc<FileStore>>,
     pub features: Vec<String>,
     pub tls: bool,
     pub quic: bool,
@@ -60,11 +76,16 @@ struct Rings {
     peak_connections: usize,
 }
 
+/// How long a per-subsystem memory snapshot is cached so rapid `/stats` or admin refreshes
+/// cannot repeatedly lock and walk large tables (such as the reputation ledger).
+const SUBSYSTEM_CACHE_TTL: Duration = Duration::from_secs(30);
+
 /// The relay's stats.
 pub struct StatsHub {
     started_ms: i64,
     sources: OnceLock<Sources>,
     rings: Mutex<Rings>,
+    subsystem_cache: Mutex<Option<(Instant, SubsystemStats)>>,
     /// Admin frames answered (all admins together).
     pub admin_requests: AtomicU64,
 }
@@ -91,8 +112,12 @@ pub struct StatsNow {
     pub list: crate::reload::ReloadSnapshot,
     pub sessions: usize,
     pub max_sessions: usize,
+    pub sessions_by_tier: SessionsByTier,
     pub peak_connections: usize,
     pub traffic: Traffic,
+    pub rates: ActivityRates,
+    pub subsystems: SubsystemStats,
+    pub process: ProcessStats,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mailbox: Option<MailboxStats>,
     pub admin_requests: u64,
@@ -141,6 +166,7 @@ impl StatsHub {
             started_ms: now_ms(),
             sources: OnceLock::new(),
             rings: Mutex::new(Rings::default()),
+            subsystem_cache: Mutex::new(None),
             admin_requests: AtomicU64::new(0),
         }
     }
@@ -290,6 +316,33 @@ impl StatsHub {
                 conns_rate_limited: m.conns_rx_ratelimited_total.get(),
             })
             .unwrap_or_default();
+        let sessions_by_tier = s
+            .session_tracker
+            .as_ref()
+            .map(|t| t.snapshot(sessions, max_sessions))
+            .unwrap_or(SessionsByTier {
+                total: sessions,
+                max: max_sessions,
+                ..Default::default()
+            });
+        let (relay_hs_total, relay_hs_rate) = s.access.handshake_stats();
+        let (ep_hs_total, ep_hs_rate) = s
+            .session_tracker
+            .as_ref()
+            .map(|t| (t.handshakes.total(), t.handshakes.per_sec()))
+            .unwrap_or((0, 0.0));
+        let (fsyncs_total, fsyncs_per_sec) = s.mailbox.as_ref().map(|m| m.fsync_stats()).unwrap_or((0, 0.0));
+        let rates = ActivityRates {
+            handshakes_total: relay_hs_total.saturating_add(ep_hs_total),
+            handshakes_per_sec: ((relay_hs_rate + ep_hs_rate) * 100.0).round() / 100.0,
+            endpoint_handshakes_total: ep_hs_total,
+            endpoint_handshakes_per_sec: ep_hs_rate,
+            relay_handshakes_total: relay_hs_total,
+            relay_handshakes_per_sec: relay_hs_rate,
+            fsyncs_total,
+            fsyncs_per_sec,
+        };
+        let subsystems = self.subsystems_snapshot(s);
         Some(StatsNow {
             version: env!("CARGO_PKG_VERSION"),
             started_ms: self.started_ms,
@@ -302,8 +355,12 @@ impl StatsHub {
             list: s.reload.snapshot(),
             sessions,
             max_sessions,
+            sessions_by_tier,
             peak_connections: peak,
             traffic,
+            rates,
+            subsystems,
+            process: ProcessStats::capture(),
             mailbox: s.mailbox.as_ref().map(|m| {
                 let online_devices = m.online_devices();
                 let (day, month) = self.peak_online_devices(online_devices);
@@ -321,6 +378,38 @@ impl StatsHub {
             }),
             admin_requests: self.admin_requests.load(Ordering::Relaxed),
         })
+    }
+
+    /// Returns the cached per-subsystem memory snapshot, refreshing at most once per
+    /// [`SUBSYSTEM_CACHE_TTL`].
+    fn subsystems_snapshot(&self, s: &Sources) -> SubsystemStats {
+        let now = Instant::now();
+        {
+            let cache = self.subsystem_cache.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some((at, snap)) = cache.as_ref()
+                && now.duration_since(*at) < SUBSYSTEM_CACHE_TTL
+            {
+                return snap.clone();
+            }
+        }
+        let mut subsystems = SubsystemStats {
+            access: s.access.mem_stats(),
+            mailbox: s.mailbox.as_ref().map(|m| m.mem_stats()),
+            shake: s.shake.as_ref().map(|x| x.mem_stats()),
+            rendezvous: s.rendezvous.as_ref().map(|x| x.mem_stats()),
+            reputation: s.reputation.as_ref().map(|x| x.mem_stats()),
+            stickers: s.stickers.as_ref().map(|x| x.mem_stats()),
+            presence_mesh: s
+                .mailbox
+                .as_ref()
+                .and_then(|m| m.mesh.as_ref())
+                .map(|m| m.mem_stats()),
+            files: s.files.as_ref().map(|f| f.mem_stats()),
+            total_estimated_bytes: 0,
+        };
+        subsystems.compute_total();
+        *self.subsystem_cache.lock().unwrap_or_else(|p| p.into_inner()) = Some((now, subsystems.clone()));
+        subsystems
     }
 
     /// The most devices online at once over the day and month histories, counting `now` too.

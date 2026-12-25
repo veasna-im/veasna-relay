@@ -118,6 +118,16 @@ pub fn clean_caps(caps: &[String]) -> Vec<String> {
 }
 
 impl Presence {
+    /// Approximate entries and heap bytes held in memory.
+    pub fn mem_estimate(&self) -> (usize, u64) {
+        let device_entries: usize = self.by_tag.values().map(Vec::len).sum();
+        let entries = device_entries + self.rate.len();
+        let bytes = (device_entries as u64)
+            .saturating_mul(256)
+            .saturating_add((self.by_tag.len() as u64).saturating_mul(128))
+            .saturating_add((self.rate.len() as u64).saturating_mul(96));
+        (entries, bytes)
+    }
     pub fn new() -> Self {
         Self::default()
     }

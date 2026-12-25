@@ -48,6 +48,7 @@ pub fn db_path_for(state_file: &Path) -> PathBuf {
 pub struct MailboxDb {
     db: Database,
     path: PathBuf,
+    fsyncs: crate::subsystem_stats::RateCounter,
 }
 
 impl MailboxDb {
@@ -62,7 +63,11 @@ impl MailboxDb {
             .set_cache_size(CACHE_BYTES)
             .create(&path)
             .with_context(|| format!("open mailbox db {}", path.display()))?;
-        let handle = MailboxDb { db, path };
+        let handle = MailboxDb {
+            db,
+            path,
+            fsyncs: crate::subsystem_stats::RateCounter::new(),
+        };
         if handle.is_initialized()? {
             let store = handle.load_all(limits)?;
             return Ok((handle, store));
@@ -73,6 +78,11 @@ impl MailboxDb {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Cumulative redb write commits and rolling per-second rate.
+    pub fn fsync_stats(&self) -> (u64, f64) {
+        (self.fsyncs.total(), self.fsyncs.per_sec())
     }
 
     fn is_initialized(&self) -> Result<bool> {
@@ -103,6 +113,7 @@ impl MailboxDb {
             meta.insert(KEY_SCHEMA, SCHEMA_VERSION.to_le_bytes().as_slice())?;
         }
         wtx.commit()?;
+        self.fsyncs.record();
 
         if state_file != self.path && state_file.exists() {
             let migrated = state_file.with_extension("json.migrated");
@@ -136,6 +147,7 @@ impl MailboxDb {
         }
         apply_delta(&wtx, delta)?;
         wtx.commit()?;
+        self.fsyncs.record();
         Ok(())
     }
 

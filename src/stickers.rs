@@ -123,6 +123,26 @@ pub struct StickerService {
 }
 
 impl StickerService {
+    /// Entry counts, disk usage, and estimated in-memory index bytes.
+    pub fn mem_stats(&self) -> crate::subsystem_stats::StickersMemStats {
+        let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let packs = st.packs.len();
+        let files = st.files.len();
+        let claims = st.first.len();
+        let disk_bytes = st.bytes();
+        let estimated_bytes = (packs as u64)
+            .saturating_mul(512)
+            .saturating_add((files as u64).saturating_mul(160))
+            .saturating_add((claims as u64).saturating_mul(160));
+        crate::subsystem_stats::StickersMemStats {
+            packs,
+            files,
+            claims,
+            disk_bytes,
+            estimated_bytes,
+        }
+    }
+
     pub fn open(cfg: &StickersSection, seed: [u8; 32]) -> Self {
         let state = std::fs::read(cfg.dir.join("state.json"))
             .ok()

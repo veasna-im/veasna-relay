@@ -1479,6 +1479,69 @@ impl Ledger {
     pub fn counts(&self) -> (usize, usize) {
         (self.first_seen.len(), self.log.len())
     }
+
+    /// Approximate total map entries and heap bytes held in memory by this ledger.
+    pub fn mem_estimate(&self) -> (usize, u64) {
+        let log_bytes = (self.log.len() as u64).saturating_mul(256);
+        let seen_bytes: u64 = self.seen_recs.iter().map(|s| (s.len() + 48) as u64).sum();
+        let honours_count: usize = self.honours.values().map(Vec::len).sum();
+        let honours_bytes: u64 = self
+            .honours
+            .values()
+            .flat_map(|v| v.iter())
+            .map(|s| (s.len() + 32) as u64)
+            .sum();
+        let profiles_bytes: u64 = self
+            .profiles
+            .iter()
+            .map(|(k, v)| (k.len() + v.len() + 64) as u64)
+            .sum();
+        let thumbs_bytes: u64 = self
+            .thumbs
+            .iter()
+            .map(|(k, v)| (k.len() + v.len() + 64) as u64)
+            .sum();
+        let stamps_bytes: u64 = self
+            .stamps
+            .iter()
+            .map(|(k, v)| (k.len() + v.len() + 64) as u64)
+            .sum();
+        let end_count: usize = self.endorsements.values().map(HashMap::len).sum();
+        let other_entries = self.first_seen.len()
+            + end_count
+            + self.given.len()
+            + self.badges.len()
+            + self.grants.len()
+            + self.flags.len()
+            + self.paused.len()
+            + self.names.len()
+            + self.by_fold.len()
+            + self.by_hash.len()
+            + self.locked.len()
+            + self.picks.len()
+            + self.active.len()
+            + self.moved.len()
+            + self.reports.len()
+            + self.leases.len()
+            + self.pending_auto.len()
+            + self.member_witnessed.len()
+            + self.cursors.len();
+        let entries = self.log.len()
+            + self.seen_recs.len()
+            + honours_count
+            + self.profiles.len()
+            + self.thumbs.len()
+            + self.stamps.len()
+            + other_entries;
+        let bytes = log_bytes
+            + seen_bytes
+            + honours_bytes
+            + profiles_bytes
+            + thumbs_bytes
+            + stamps_bytes
+            + (other_entries as u64).saturating_mul(160);
+        (entries, bytes)
+    }
 }
 
 #[cfg(test)]

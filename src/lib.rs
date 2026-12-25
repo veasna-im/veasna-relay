@@ -20,6 +20,7 @@ pub mod server;
 pub mod shake;
 pub mod stats;
 pub mod stickers;
+pub mod subsystem_stats;
 pub mod trace;
 
 pub use access::{AccessMode, RelayAccess};

@@ -385,6 +385,29 @@ impl ShakeHub {
         Self::default()
     }
 
+    /// Entry counts and estimated heap bytes held in memory.
+    pub fn mem_stats(&self) -> crate::subsystem_stats::ShakeMemStats {
+        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let entries = inner.entries.len();
+        let areas = inner.area_entries.len();
+        let waiting_conns = inner.waiting_conns.len();
+        let rate_entries = inner.ip_rates.len() + inner.conn_rates.len();
+        let estimated_bytes = (entries as u64)
+            .saturating_mul(512)
+            .saturating_add((inner.pub_to_ep.len() as u64).saturating_mul(160))
+            .saturating_add((areas as u64).saturating_mul(160))
+            .saturating_add((inner.area_notifies.len() as u64).saturating_mul(96))
+            .saturating_add((waiting_conns as u64).saturating_mul(80))
+            .saturating_add((rate_entries as u64).saturating_mul(96));
+        crate::subsystem_stats::ShakeMemStats {
+            entries,
+            areas,
+            waiting_conns,
+            rate_entries,
+            estimated_bytes,
+        }
+    }
+
     /// Removes expired entries.
     pub fn prune(&self, server_ms: i64) {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());

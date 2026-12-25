@@ -375,6 +375,17 @@ impl Beats {
             .filter(|e| e.until_ms > now)
             .count()
     }
+
+    /// Approximate entries and heap bytes held in memory.
+    pub fn mem_estimate(&self) -> (usize, u64) {
+        let beat_entries: usize = self.by_tag.values().map(HashMap::len).sum();
+        let entries = beat_entries + self.rate.len();
+        let bytes = (beat_entries as u64)
+            .saturating_mul(192)
+            .saturating_add((self.by_tag.len() as u64).saturating_mul(128))
+            .saturating_add((self.rate.len() as u64).saturating_mul(96));
+        (entries, bytes)
+    }
 }
 
 /// Escalating blocks for senders that keep going over their budgets or keep sending what
@@ -401,6 +412,12 @@ pub const BLOCK_STEPS_MS: [i64; 3] = [3_600_000, 24 * 3_600_000, 7 * 24 * 3_600_
 impl Penalty {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Approximate entries and heap bytes held in memory.
+    pub fn mem_estimate(&self) -> (usize, u64) {
+        let n = self.keys.len();
+        (n, (n as u64).saturating_mul(128))
     }
 
     /// Whether `key` is blocked now.

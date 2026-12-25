@@ -260,22 +260,6 @@ pub async fn start(cfg: &Config) -> Result<RunningRelay> {
         triggers.lists.clone(),
     );
 
-    let health = if cfg.status.enabled {
-        let state = HealthState {
-            access: access.clone(),
-            reload: reload_stats.clone(),
-            tls: cfg.tls.is_some(),
-            quic: server.quic_addr().is_some(),
-        };
-        let (addr, handle) = health::spawn(cfg.status.bind, state)
-            .await
-            .with_context(|| format!("cannot start /healthz on {}", cfg.status.bind))?;
-        tracing::info!("health endpoint on http://{addr}/healthz");
-        Some((addr, handle))
-    } else {
-        None
-    };
-
     let mut cert_files = Vec::new();
     if let Some(t) = &cfg.tls {
         match t.cert_mode {
@@ -292,6 +276,12 @@ pub async fn start(cfg: &Config) -> Result<RunningRelay> {
         metrics: Some(server.metrics().server.clone()),
         mailbox: endpoint.as_ref().and_then(|e| e.mailbox.clone()),
         sessions: endpoint.as_ref().map(|e| (e.sessions.clone(), e.max_sessions)),
+        session_tracker: endpoint.as_ref().map(|e| e.session_tracker.clone()),
+        shake: endpoint.as_ref().and_then(|e| e.shake.clone()),
+        rendezvous: endpoint.as_ref().and_then(|e| e.rendezvous.clone()),
+        reputation: endpoint.as_ref().and_then(|e| e.reputation.clone()),
+        stickers: endpoint.as_ref().and_then(|e| e.stickers.clone()),
+        files: file_store.clone(),
         features: endpoint.as_ref().map(|e| e.features()).unwrap_or_default(),
         tls: cfg.tls.is_some(),
         quic: server.quic_addr().is_some(),
@@ -301,6 +291,23 @@ pub async fn start(cfg: &Config) -> Result<RunningRelay> {
         .as_ref()
         .is_some_and(|e| e.admin.is_some())
         .then(|| stats.spawn_sampler());
+
+    let health = if cfg.status.enabled {
+        let state = HealthState {
+            access: access.clone(),
+            reload: reload_stats.clone(),
+            stats: stats.clone(),
+            tls: cfg.tls.is_some(),
+            quic: server.quic_addr().is_some(),
+        };
+        let (addr, handle) = health::spawn(cfg.status.bind, state)
+            .await
+            .with_context(|| format!("cannot start /healthz on {}", cfg.status.bind))?;
+        tracing::info!("health endpoint on http://{addr}/healthz (and /stats)");
+        Some((addr, handle))
+    } else {
+        None
+    };
 
     Ok(RunningRelay {
         server,
