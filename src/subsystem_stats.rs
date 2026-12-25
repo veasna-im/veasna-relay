@@ -239,6 +239,11 @@ pub struct StickersMemStats {
 pub struct PresenceMeshMemStats {
     pub peers: usize,
     pub warm_sessions: usize,
+    pub cache_entries: usize,
+    pub home_hints: usize,
+    pub cache_hits: u64,
+    pub home_hits: u64,
+    pub broadcasts: u64,
     pub estimated_bytes: u64,
 }
 
