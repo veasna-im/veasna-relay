@@ -2069,6 +2069,9 @@ async fn serve_session(
                                 } else {
                                     mb.presence()
                                         .announce(&m, dev, &endpoint_id, &caps, &home, ctx.id, now);
+                                    if let Some(mesh) = &mb.mesh {
+                                        mesh.invalidate(&m);
+                                    }
                                     announced = true;
                                 }
                                 serde_json::to_value(MailboxFrame::Announced {

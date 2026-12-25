@@ -272,22 +272,38 @@ impl PresenceMesh {
         out
     }
 
+    /// Drops cached lookup entries and home-peer hints for `mailbox` (e.g. when a device
+    /// comes online locally so a stale negative cannot hide it).
+    pub fn invalidate(&self, mailbox: &str) {
+        let tag = mailbox.trim().to_lowercase();
+        let prefix = format!("{tag}|");
+        let mut c = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+        c.lookups.retain(|k, _| !k.starts_with(&prefix));
+        c.home_hints.remove(&tag);
+    }
+
     /// Queries one peer for a lookup frame and tags any returned devices with its relay URL.
-    async fn lookup_peer(&self, idx: usize, frame: &serde_json::Value) -> (usize, String, Vec<SeenDevice>) {
+    /// Returns `None` on timeout, transport error, or non-`Seen` error response (such as
+    /// `rate_limited`) so transient failures are never cached as negative answers.
+    async fn lookup_peer(
+        &self,
+        idx: usize,
+        frame: &serde_json::Value,
+    ) -> (usize, String, Option<Vec<SeenDevice>>) {
         let p = &self.peers[idx];
         let v = tokio::time::timeout(PEER_WAIT, self.ask(p, frame)).await;
         let devices = match v {
             Ok(Ok(v)) => match serde_json::from_value::<MailboxFrame>(v) {
-                Ok(MailboxFrame::Seen { devices, .. }) => devices,
-                _ => Vec::new(),
+                Ok(MailboxFrame::Seen { devices, .. }) => Some(devices),
+                _ => None,
             },
             Ok(Err(e)) => {
                 tracing::debug!(peer = %&p.id_hex[..8], "presence peer: {e:#}");
-                Vec::new()
+                None
             }
             Err(_) => {
                 tracing::debug!(peer = %&p.id_hex[..8], "presence peer: no answer in time");
-                Vec::new()
+                None
             }
         };
         (idx, p.url_text.clone(), devices)
@@ -295,6 +311,7 @@ impl PresenceMesh {
 
     /// Forwards a contact's lookup (`hops: 1`). Uses the 15 s positive/negative cache first,
     /// then queries the remembered home peer alone before falling back to the remaining peers.
+    /// A negative (empty) result is cached only when every asked peer answered cleanly.
     pub async fn lookup(
         self: &Arc<Self>,
         mailbox: &str,
@@ -331,23 +348,27 @@ impl PresenceMesh {
             .unwrap_or_else(|p| p.into_inner())
             .get_home(mailbox, now)
             .filter(|idx| *idx < self.peers.len());
+        let mut all_answered = true;
         if let Some(idx) = hinted {
-            let (_, url, devices) = self.lookup_peer(idx, &frame).await;
-            if !devices.is_empty() {
-                let out: Vec<SeenDevice> = devices
-                    .into_iter()
-                    .map(|mut d| {
-                        d.relay = url.clone();
-                        d
-                    })
-                    .collect();
-                self.home_hits.fetch_add(1, Ordering::Relaxed);
-                self.cache.lock().unwrap_or_else(|p| p.into_inner()).put_lookup(
-                    cache_key,
-                    out.clone(),
-                    Instant::now(),
-                );
-                return out;
+            match self.lookup_peer(idx, &frame).await {
+                (_, url, Some(devices)) if !devices.is_empty() => {
+                    let out: Vec<SeenDevice> = devices
+                        .into_iter()
+                        .map(|mut d| {
+                            d.relay = url.clone();
+                            d
+                        })
+                        .collect();
+                    self.home_hits.fetch_add(1, Ordering::Relaxed);
+                    self.cache.lock().unwrap_or_else(|p| p.into_inner()).put_lookup(
+                        cache_key,
+                        out.clone(),
+                        Instant::now(),
+                    );
+                    return out;
+                }
+                (_, _, None) => all_answered = false,
+                (_, _, Some(_)) => {}
             }
         }
 
@@ -366,16 +387,21 @@ impl PresenceMesh {
         let mut answered = 0usize;
         let mut found_home: Option<usize> = None;
         while let Some(r) = tasks.join_next().await {
-            if let Ok((idx, url, devices)) = r {
-                answered += 1;
-                if !devices.is_empty() && found_home.is_none() {
-                    found_home = Some(idx);
+            match r {
+                Ok((idx, url, Some(devices))) => {
+                    answered += 1;
+                    if !devices.is_empty() && found_home.is_none() {
+                        found_home = Some(idx);
+                    }
+                    tracing::debug!(mailbox = %&mailbox[..8.min(mailbox.len())], peer = %url, online = devices.len(), "presence lookup forwarded");
+                    out.extend(devices.into_iter().map(|mut d| {
+                        d.relay = url.clone();
+                        d
+                    }));
                 }
-                tracing::debug!(mailbox = %&mailbox[..8.min(mailbox.len())], peer = %url, online = devices.len(), "presence lookup forwarded");
-                out.extend(devices.into_iter().map(|mut d| {
-                    d.relay = url.clone();
-                    d
-                }));
+                Ok((_, _, None)) | Err(_) => {
+                    all_answered = false;
+                }
             }
         }
         let done_now = Instant::now();
@@ -384,7 +410,9 @@ impl PresenceMesh {
             if let Some(idx) = found_home {
                 c.put_home(mailbox.to_string(), idx, done_now);
             }
-            c.put_lookup(cache_key, out.clone(), done_now);
+            if should_cache_lookup(&out, all_answered) {
+                c.put_lookup(cache_key, out.clone(), done_now);
+            }
         }
         tracing::debug!(
             mailbox = %&mailbox[..8.min(mailbox.len())],
@@ -433,6 +461,12 @@ pub fn merge(mut all: Vec<SeenDevice>) -> Vec<SeenDevice> {
     let mut seen = HashSet::new();
     all.retain(|d| seen.insert(d.device.clone()));
     all
+}
+
+/// Only cache an empty (negative) result when every asked peer answered cleanly;
+/// positive results are always safe to cache even if another peer timed out.
+fn should_cache_lookup(devices: &[SeenDevice], all_answered: bool) -> bool {
+    !devices.is_empty() || all_answered
 }
 
 #[cfg(test)]
@@ -534,5 +568,26 @@ mod tests {
         );
         assert_eq!(c.get_home("box2", t0 + Duration::from_secs(60)), Some(1));
         assert_eq!(c.get_home("box2", t0 + Duration::from_secs(301)), None);
+
+        // Partial timeout must NOT cache an empty negative, but still caches positive results.
+        assert!(!should_cache_lookup(&[], false));
+        assert!(should_cache_lookup(&[], true));
+        assert!(should_cache_lookup(&[dev], false));
+
+        // Local announce invalidates cached lookups and home hints for that mailbox.
+        let key = SecretKey::from_bytes(&[7; 32]);
+        let other = mhex::encode(SecretKey::from_bytes(&[8; 32]).public().as_bytes());
+        let mesh = PresenceMesh::new(&[format!("{other}@https://n1.example/relay")], &key).unwrap();
+        {
+            let mut mc = mesh.cache.lock().unwrap();
+            mc.put_lookup("box1|pass1".into(), Vec::new(), t0);
+            mc.put_lookup("box2|pass2".into(), Vec::new(), t0);
+            mc.put_home("box1".into(), 0, t0);
+        }
+        mesh.invalidate("box1");
+        let mc = mesh.cache.lock().unwrap();
+        assert_eq!(mc.get_lookup("box1|pass1", t0), None);
+        assert_eq!(mc.get_home("box1", t0), None);
+        assert!(mc.get_lookup("box2|pass2", t0).is_some());
     }
 }
