@@ -73,6 +73,10 @@ pub enum Frame {
         /// Version 2: 32 random bytes (hex) a device signs to register its mailbox in this session.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         challenge: Option<String>,
+        /// Optional load hint (Phase 1.10): `0` = normal, `1` = elevated, `2` = critical
+        /// (absent = `0`). Older clients ignore unknown fields.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        load: Option<u8>,
     },
     /// Client → relay: keep-alive; `n` is echoed.
     Ping {
@@ -450,6 +454,10 @@ pub async fn spawn(
     };
     let ep = endpoint.clone();
     let idle = Duration::from_secs(cfg.idle_timeout_secs.max(PING_SECS + 5));
+    let advertise_load_hint = cfg.advertise_load_hint;
+    let redirect_unregistered_when_busy = cfg.redirect_unregistered_when_busy;
+    let self_id_hex = hex(endpoint.id().as_bytes());
+    let redirect_urls = Arc::new(signed_redirect_urls(cfg, &self_id_hex));
     let max_sessions = guard.caps().max_sessions.max(1);
     let sessions = Arc::new(Semaphore::new(max_sessions));
     let sessions_out = sessions.clone();
@@ -473,6 +481,7 @@ pub async fn spawn(
             let sessions = sessions.clone();
             let session_tracker = session_tracker.clone();
             let guard = guard.clone();
+            let redirect_urls = redirect_urls.clone();
             let mb = mb.clone();
             let rdv = rdv.clone();
             let shk = shk.clone();
@@ -499,6 +508,7 @@ pub async fn spawn(
                 let _session_guard = session_tracker.enter(tier);
                 let ctx = SessionCtx {
                     id,
+                    tier,
                     mailbox: mb.as_deref(),
                     rendezvous: rdv.as_deref(),
                     shake: shk.as_deref(),
@@ -507,6 +517,9 @@ pub async fn spawn(
                     admin: ad.as_deref(),
                     session_tracker: &session_tracker,
                     guard: &guard,
+                    advertise_load_hint,
+                    redirect_unregistered_when_busy,
+                    redirect_urls: &redirect_urls,
                     client_ip: access.client_ip(&peer),
                 };
                 if let Err(e) = serve_session(&conn, idle, &ctx).await {
@@ -1594,9 +1607,71 @@ fn err(code: &str, message: &str) -> serde_json::Value {
 }
 
 /// What a session works with.
+/// Default retry delay advertised in `busy` redirect error frames (ms).
+const BUSY_RETRY_MS: u64 = 5_000;
+/// Maximum number of alternative signed relay URLs included in a `busy` redirect frame.
+const MAX_REDIRECT_URLS: usize = 4;
+
+fn pressure_load_code(level: crate::guardrails::PressureLevel) -> u8 {
+    match level {
+        crate::guardrails::PressureLevel::Normal => 0,
+        crate::guardrails::PressureLevel::Elevated => 1,
+        crate::guardrails::PressureLevel::Critical => 2,
+    }
+}
+
+/// Builds the list of alternative relay URLs for `busy` redirects strictly from the configured
+/// signed relay list (`reputation.relays`) cross-referenced with configured peer URLs
+/// (`reputation.peers` / `presence.peers`), excluding this relay. Never accepts free text.
+fn signed_redirect_urls(cfg: &EndpointSection, self_id_hex: &str) -> Vec<String> {
+    let signed_ids: HashSet<String> = cfg
+        .reputation
+        .relays
+        .iter()
+        .map(|id| id.trim().to_lowercase())
+        .filter(|id| !id.is_empty() && id != self_id_hex)
+        .collect();
+    if signed_ids.is_empty() {
+        return Vec::new();
+    }
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for entry in cfg.reputation.peers.iter().chain(cfg.presence.peers.iter()) {
+        let Some((id, url)) = entry.split_once('@') else {
+            continue;
+        };
+        let id = id.trim().to_lowercase();
+        let url = url.trim();
+        if !signed_ids.contains(&id) || peer_relay_url(url).is_none() {
+            continue;
+        }
+        if seen.insert(url.to_string()) {
+            out.push(url.to_string());
+            if out.len() >= MAX_REDIRECT_URLS {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn busy_redirect_frame(retry_ms: u64, try_urls: &[String]) -> serde_json::Value {
+    let mut obj = serde_json::json!({
+        "t": "error",
+        "code": "busy",
+        "message": "this relay is busy: try another relay",
+        "retry_ms": retry_ms,
+    });
+    if !try_urls.is_empty() {
+        obj["try"] = serde_json::json!(try_urls);
+    }
+    obj
+}
+
 struct SessionCtx<'a> {
     /// Unique per session (rendezvous sides are bound to it).
     id: u64,
+    tier: crate::subsystem_stats::SessionTier,
     mailbox: Option<&'a MailboxService>,
     rendezvous: Option<&'a Rendezvous>,
     shake: Option<&'a crate::shake::ShakeHub>,
@@ -1605,6 +1680,9 @@ struct SessionCtx<'a> {
     admin: Option<&'a crate::admin::AdminService>,
     session_tracker: &'a Arc<crate::subsystem_stats::SessionTracker>,
     guard: &'a Arc<crate::guardrails::MemoryGuard>,
+    advertise_load_hint: bool,
+    redirect_unregistered_when_busy: bool,
+    redirect_urls: &'a [String],
     /// Where the client connected from, when the relay knows (trusted front).
     client_ip: Option<std::net::IpAddr>,
 }
@@ -1767,34 +1845,48 @@ async fn serve_session(
         }
         let reply: serde_json::Value = match serde_json::from_value::<Frame>(v.clone()) {
             Ok(Frame::Hello { v: asked, trace }) => {
-                traced = trace;
-                let top = top_version(mailbox.is_some(), ctx.rendezvous.is_some(), ctx.shake.is_some())
-                    .min(VERSION);
-                version = asked.clamp(1, top);
-                let mut f = features(
-                    mailbox.is_some() && version >= proto::MAILBOX_VERSION,
-                    mailbox.is_some_and(|m| m.assist),
-                    ctx.rendezvous.is_some() && version >= RENDEZVOUS_VERSION,
-                );
-                if ctx.reputation.is_some() && version >= proto::MAILBOX_VERSION {
-                    f.push("reputation".into());
+                // Phase 1.10: never refuse an already-registered or Tier 0 session; only new
+                // unregistered sessions get `busy` + signed-list redirect under Critical pressure.
+                let is_registered = ctx.tier == crate::subsystem_stats::SessionTier::Tier0
+                    || !own.is_empty()
+                    || !delegated.is_empty();
+                let pressure = ctx.guard.pressure();
+                if ctx.redirect_unregistered_when_busy
+                    && !is_registered
+                    && pressure == crate::guardrails::PressureLevel::Critical
+                {
+                    busy_redirect_frame(BUSY_RETRY_MS, ctx.redirect_urls)
+                } else {
+                    traced = trace;
+                    let top = top_version(mailbox.is_some(), ctx.rendezvous.is_some(), ctx.shake.is_some())
+                        .min(VERSION);
+                    version = asked.clamp(1, top);
+                    let mut f = features(
+                        mailbox.is_some() && version >= proto::MAILBOX_VERSION,
+                        mailbox.is_some_and(|m| m.assist),
+                        ctx.rendezvous.is_some() && version >= RENDEZVOUS_VERSION,
+                    );
+                    if ctx.reputation.is_some() && version >= proto::MAILBOX_VERSION {
+                        f.push("reputation".into());
+                    }
+                    if mailbox.is_some_and(|m| m.mesh.is_some()) && version >= proto::MAILBOX_VERSION {
+                        f.push("presence_mesh".into());
+                    }
+                    if ctx.stickers.is_some() && version >= proto::MAILBOX_VERSION {
+                        f.push("stickers".into());
+                    }
+                    if ctx.shake.is_some() && version >= proto::MAILBOX_VERSION {
+                        f.push("shake".into());
+                    }
+                    serde_json::to_value(Frame::Welcome {
+                        v: version,
+                        features: f,
+                        ping_secs: PING_SECS,
+                        idle_secs: idle.as_secs(),
+                        challenge: (version >= proto::MAILBOX_VERSION).then(|| hex(&challenge)),
+                        load: ctx.advertise_load_hint.then(|| pressure_load_code(pressure)),
+                    })?
                 }
-                if mailbox.is_some_and(|m| m.mesh.is_some()) && version >= proto::MAILBOX_VERSION {
-                    f.push("presence_mesh".into());
-                }
-                if ctx.stickers.is_some() && version >= proto::MAILBOX_VERSION {
-                    f.push("stickers".into());
-                }
-                if ctx.shake.is_some() && version >= proto::MAILBOX_VERSION {
-                    f.push("shake".into());
-                }
-                serde_json::to_value(Frame::Welcome {
-                    v: version,
-                    features: f,
-                    ping_secs: PING_SECS,
-                    idle_secs: idle.as_secs(),
-                    challenge: (version >= proto::MAILBOX_VERSION).then(|| hex(&challenge)),
-                })?
             }
             Ok(Frame::Ping { n }) => serde_json::to_value(Frame::Pong { n })?,
             Ok(_) => err("unexpected", "not a client frame"),
@@ -2223,5 +2315,66 @@ impl KeepAlive {
             );
         }
         Ok(serde_json::from_value(v)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::guardrails::PressureLevel;
+
+    #[test]
+    fn welcome_load_hint_omits_when_none_and_serializes_when_some() {
+        let base = Frame::Welcome {
+            v: 2,
+            features: vec!["mailbox".into()],
+            ping_secs: 25,
+            idle_secs: 90,
+            challenge: None,
+            load: None,
+        };
+        let v = serde_json::to_value(&base).unwrap();
+        assert!(v.get("load").is_none());
+
+        let loaded = Frame::Welcome {
+            v: 2,
+            features: vec!["mailbox".into()],
+            ping_secs: 25,
+            idle_secs: 90,
+            challenge: None,
+            load: Some(pressure_load_code(PressureLevel::Elevated)),
+        };
+        let v = serde_json::to_value(&loaded).unwrap();
+        assert_eq!(v["load"], 1);
+    }
+
+    #[test]
+    fn signed_redirect_urls_only_allows_signed_list_and_excludes_self() {
+        let self_id = "aa".repeat(32);
+        let peer_ok = "bb".repeat(32);
+        let peer_unlisted = "cc".repeat(32);
+        let mut cfg = EndpointSection::default();
+        cfg.reputation.relays = vec![self_id.clone(), peer_ok.clone()];
+        cfg.reputation.peers = vec![
+            format!("{self_id}@https://self.example/relay"),
+            format!("{peer_ok}@https://n0.example/relay"),
+            format!("{peer_unlisted}@https://attacker.example/relay"),
+        ];
+        cfg.presence.peers = vec![format!("{peer_ok}@https://n0.example/relay")];
+
+        let urls = signed_redirect_urls(&cfg, &self_id);
+        assert_eq!(urls, vec!["https://n0.example/relay".to_string()]);
+    }
+
+    #[test]
+    fn busy_redirect_frame_shape_matches_spec() {
+        let f_empty = busy_redirect_frame(5_000, &[]);
+        assert_eq!(f_empty["t"], "error");
+        assert_eq!(f_empty["code"], "busy");
+        assert_eq!(f_empty["retry_ms"], 5_000);
+        assert!(f_empty.get("try").is_none());
+
+        let f_try = busy_redirect_frame(5_000, &["https://n0.example/relay".into()]);
+        assert_eq!(f_try["try"], serde_json::json!(["https://n0.example/relay"]));
     }
 }
