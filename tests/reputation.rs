@@ -265,3 +265,75 @@ async fn reputation_over_two_relays() {
     // The ledger survives a restart.
     assert!(std::fs::metadata(da.path().join("reputation.json")).is_ok());
 }
+
+/// Regression check for relay #47 with Phase 1.5 warm reputation sessions: both
+/// `presence_mesh` and `reputation` share the single peer client endpoint and keep warm
+/// sessions to the peer relay open simultaneously without reconnect churn.
+#[tokio::test(flavor = "multi_thread")]
+async fn presence_mesh_and_reputation_stay_up_together_without_churn() {
+    let da = tempfile::tempdir().unwrap();
+    let relay_a = veasna_relay::start(&config(da.path(), &KEY_A, vec![]))
+        .await
+        .unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        relay_a.endpoint().unwrap().endpoint.online(),
+    )
+    .await
+    .expect("relay_a online");
+    let url_a = format!("http://{}", relay_a.http_addr().unwrap());
+    let peer_a = format!("{}@{url_a}", pubhex(&KEY_A));
+
+    let db = tempfile::tempdir().unwrap();
+    let mut cfg_b = config(db.path(), &KEY_B, vec![peer_a.clone()]);
+    cfg_b.endpoint.presence.peers = vec![peer_a];
+    let relay_b = veasna_relay::start(&cfg_b).await.unwrap();
+
+    // Wait for both presence_mesh and reputation warm peer sessions on relay_b to connect to relay_a.
+    let mut ready = false;
+    for _ in 0..80 {
+        let Some(s) = relay_a.stats.now() else {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            continue;
+        };
+        let active = s.sessions_by_tier.tier0 + s.sessions_by_tier.tier1 + s.sessions_by_tier.tier2;
+        if active >= 2 {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let mesh_warm = relay_b
+        .endpoint()
+        .unwrap()
+        .mailbox
+        .as_ref()
+        .unwrap()
+        .mesh
+        .as_ref()
+        .unwrap()
+        .mem_stats()
+        .warm_sessions;
+    assert!(
+        ready,
+        "expected both presence_mesh and reputation warm sessions to connect; mesh_warm={mesh_warm}, relay_a={:?}",
+        relay_a.stats.now().map(|s| (s.sessions_by_tier, s.rates))
+    );
+
+    let hs_before = relay_a.stats.now().unwrap().rates.handshakes_total;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let after = relay_a.stats.now().unwrap();
+    let active_after =
+        after.sessions_by_tier.tier0 + after.sessions_by_tier.tier1 + after.sessions_by_tier.tier2;
+    assert!(
+        active_after >= 2,
+        "both warm sessions should stay up together (got {active_after})"
+    );
+    assert_eq!(
+        after.rates.handshakes_total, hs_before,
+        "no reconnect churn while both warm sessions stay open"
+    );
+
+    relay_b.shutdown().await;
+    relay_a.shutdown().await;
+}

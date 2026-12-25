@@ -11,7 +11,7 @@ use std::{
     collections::{HashMap, HashSet},
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicI64, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -33,6 +33,12 @@ pub const PEER_WAIT: Duration = Duration::from_millis(1_500);
 const PEER_PING: Duration = Duration::from_secs(25);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
+}
+
 struct Peer {
     id_hex: String,
     id: PublicKey,
@@ -40,6 +46,8 @@ struct Peer {
     /// The URL as configured (what answers name as `relay`).
     url_text: String,
     session: Mutex<Option<KeepAlive>>,
+    /// Epoch milliseconds when this peer last served a lookup or status query.
+    last_used_ms: AtomicI64,
 }
 
 /// How long a forwarded lookup answer (positive or negative) is cached before asking peers again.
@@ -109,6 +117,8 @@ impl MeshCache {
 pub struct PresenceMesh {
     peers: Vec<Peer>,
     client: OnceCell<Endpoint>,
+    /// Opt-in idle close window (seconds) for peer sessions; `0` preserves eager warm pings.
+    idle_close_secs: AtomicU64,
     cache: std::sync::Mutex<MeshCache>,
     cache_hits: AtomicU64,
     home_hits: AtomicU64,
@@ -135,6 +145,7 @@ impl PresenceMesh {
                     url: crate::endpoint::peer_relay_url(url)?,
                     url_text: url.trim().to_string(),
                     session: Mutex::new(None),
+                    last_used_ms: AtomicI64::new(0),
                 })
             })
             .collect();
@@ -142,12 +153,18 @@ impl PresenceMesh {
             Arc::new(Self {
                 peers,
                 client: OnceCell::new(),
+                idle_close_secs: AtomicU64::new(0),
                 cache: std::sync::Mutex::new(MeshCache::default()),
                 cache_hits: AtomicU64::new(0),
                 home_hits: AtomicU64::new(0),
                 broadcasts: AtomicU64::new(0),
             })
         })
+    }
+
+    /// Configures opt-in lazy peer sessions and idle close timeout (`0` = eager warm pings).
+    pub fn set_idle_close_secs(&self, secs: u64) {
+        self.idle_close_secs.store(secs, Ordering::Relaxed);
     }
 
     /// The peers' endpoint ids (hex), whose forwarded lookups don't count against an endpoint's
@@ -215,6 +232,7 @@ impl PresenceMesh {
 
     /// One request to a peer on its kept session (opened when needed, once again on failure).
     async fn ask(&self, p: &Peer, frame: &serde_json::Value) -> Result<serde_json::Value> {
+        p.last_used_ms.store(now_ms(), Ordering::Relaxed);
         let mut slot = p.session.lock().await;
         for attempt in 0..2 {
             if slot.is_none() {
@@ -425,17 +443,30 @@ impl PresenceMesh {
         out
     }
 
-    /// Keeps the peer sessions open: a ping every 25 s (a closed one opens again on the next
-    /// lookup).
+    /// Keeps peer sessions open: a ping every 25 s (or, when `idle_close_secs > 0`, opens
+    /// sessions lazily on demand and closes sessions idle past `idle_close_secs`).
     pub fn spawn(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
         let me = self.clone();
         tokio::spawn(async move {
             let mut t = tokio::time::interval(PEER_PING);
             loop {
                 t.tick().await;
+                let idle_close_ms = me.idle_close_secs.load(Ordering::Relaxed).saturating_mul(1_000) as i64;
+                let now = now_ms();
                 for p in &me.peers {
                     let mut slot = p.session.lock().await;
-                    if slot.is_none() {
+                    if idle_close_ms > 0 {
+                        if slot.is_none() {
+                            continue;
+                        }
+                        let last = p.last_used_ms.load(Ordering::Relaxed);
+                        if should_close_idle_peer(now, last, idle_close_ms) {
+                            if let Some(s) = slot.take() {
+                                s.conn.close(0u32.into(), b"idle");
+                            }
+                            continue;
+                        }
+                    } else if slot.is_none() {
                         match me.open(p).await {
                             Ok(s) => *slot = Some(s),
                             Err(e) => {
@@ -453,6 +484,10 @@ impl PresenceMesh {
             }
         })
     }
+}
+
+fn should_close_idle_peer(now_ms: i64, last_used_ms: i64, idle_close_ms: i64) -> bool {
+    idle_close_ms > 0 && now_ms.saturating_sub(last_used_ms) >= idle_close_ms
 }
 
 /// Merges answers: one entry per device, the most recently heard first.
@@ -536,6 +571,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(m.peer_ids(), HashSet::from([other]));
+    }
+
+    #[test]
+    fn idle_peer_close_respects_window() {
+        assert!(!should_close_idle_peer(100_000, 100_000, 0));
+        assert!(!should_close_idle_peer(100_000, 50_000, 60_000));
+        assert!(should_close_idle_peer(110_000, 50_000, 60_000));
+        assert!(should_close_idle_peer(200_000, 50_000, 60_000));
     }
 
     #[test]

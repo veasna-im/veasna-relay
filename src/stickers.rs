@@ -89,7 +89,7 @@ struct First {
     ms: i64,
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct State {
     /// `<root hex>/<pack id>` → the pack.
     packs: BTreeMap<String, Pack>,
@@ -406,31 +406,41 @@ impl StickerService {
     }
 
     pub fn save(&self) {
-        let snap = {
+        // Clone state under the lock, then serialize JSON and write to disk outside the lock
+        // so concurrent sticker reads/writes never stall on serialization or filesystem I/O.
+        let snap_state = {
             let mut s = self.lock();
             if !s.dirty {
                 return;
             }
             s.dirty = false;
-            serde_json::to_vec(&*s)
+            s.clone()
         };
-        let Ok(snap) = snap else { return };
+        let Ok(snap) = serde_json::to_vec(&snap_state) else {
+            self.lock().dirty = true;
+            return;
+        };
         let path = self.dir.join("state.json");
         let tmp = path.with_extension("json.tmp");
         if let Err(e) = std::fs::write(&tmp, &snap).and_then(|_| std::fs::rename(&tmp, &path)) {
             tracing::warn!("cannot save {}: {e}", path.display());
+            self.lock().dirty = true;
         }
     }
 
-    /// Upkeep every ten minutes: expiry, then a snapshot.
+    /// Upkeep every ten minutes: expiry, then a snapshot (off the async worker threads).
     pub fn spawn(self: &Arc<Self>) -> JoinHandle<()> {
         let me = self.clone();
         tokio::spawn(async move {
             let mut t = tokio::time::interval(Duration::from_secs(600));
             loop {
                 t.tick().await;
-                me.collect(now_ms());
-                me.save();
+                let svc = me.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    svc.collect(now_ms());
+                    svc.save();
+                })
+                .await;
             }
         })
     }

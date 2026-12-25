@@ -424,6 +424,11 @@ pub struct PresenceSection {
     /// `"<endpoint id>@<relay url>"`. This relay may be listed too (it is skipped).
     #[serde(default)]
     pub peers: Vec<String>,
+    /// Opt-in: close idle presence-mesh peer sessions after this many seconds without a
+    /// forwarded lookup or status query, and open peer sessions lazily on demand instead of
+    /// pinging every peer every 25 s forever. `0` (default) preserves eager warm pings.
+    #[serde(default)]
+    pub idle_close_peer_secs: u64,
     /// Global budget for forwarded lookups received from peer relays per minute (default `0` = off).
     /// When exceeded, answers `rate_limited` ("try again later") rather than empty/offline.
     #[serde(default)]
@@ -468,6 +473,11 @@ pub struct ReputationSection {
     /// Everyone together, per second; above it searches and resubmissions are answered `busy`.
     #[serde(default = "default_rep_ops")]
     pub ops_per_second: u32,
+    /// Opt-in: maximum number of peer relays to sync with per `sync_secs` tick, rotating
+    /// through the peer list across ticks so per-tick work stays bounded in larger meshes.
+    /// `0` (default) syncs with all configured peers every tick.
+    #[serde(default)]
+    pub max_peers_per_sync: usize,
 }
 
 impl Default for ReputationSection {
@@ -484,6 +494,7 @@ impl Default for ReputationSection {
             reads_per_minute: default_rep_reads(),
             searches_per_minute: default_rep_searches(),
             ops_per_second: default_rep_ops(),
+            max_peers_per_sync: 0,
         }
     }
 }

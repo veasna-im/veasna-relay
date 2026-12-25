@@ -326,6 +326,26 @@ impl Ledger {
 
     pub fn snapshot(&mut self) -> Vec<u8> {
         self.dirty = false;
+        self.to_snapshot_bytes()
+    }
+
+    /// Clones the ledger if dirty and clears the dirty flag, so callers can serialize
+    /// (`to_snapshot_bytes`) and write to disk without holding the ledger mutex.
+    pub fn take_snapshot_clone(&mut self) -> Option<Self> {
+        if !self.dirty {
+            return None;
+        }
+        self.dirty = false;
+        Some(self.clone())
+    }
+
+    /// Marks the ledger dirty (e.g. if writing a snapshot to disk failed).
+    pub fn mark_dirty(&mut self) {
+        self.dirty = true;
+    }
+
+    /// Serializes this ledger snapshot to JSON bytes.
+    pub fn to_snapshot_bytes(&self) -> Vec<u8> {
         serde_json::to_vec(self).unwrap_or_default()
     }
 
