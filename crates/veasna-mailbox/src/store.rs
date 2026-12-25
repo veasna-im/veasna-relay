@@ -472,7 +472,10 @@ impl Mailboxes {
     /// Exports the entire store as a [`crate::store_delta::StoreDelta`] (used for one-time
     /// migration from `mailbox.json` or recovery after a failed DB commit).
     pub fn export_full(&self) -> crate::store_delta::StoreDelta {
-        let mut delta = crate::store_delta::StoreDelta::default();
+        let mut delta = crate::store_delta::StoreDelta {
+            full: true,
+            ..Default::default()
+        };
         for (tag, b) in &self.boxes {
             delta.boxes.push((tag.clone(), Some(b.meta())));
             for (dev, key) in &b.pq_keys {

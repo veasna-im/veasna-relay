@@ -1068,3 +1068,24 @@ async fn away_beat_wins_over_a_held_session() {
     .unwrap();
     assert_eq!(state(other.mailbox(&ask).await.unwrap()), PersonState::Online);
 }
+
+/// A relay that can't open its mailbox database (here: another copy still has it) must not start:
+/// with an empty index it would delete every envelope on disk.
+#[tokio::test(flavor = "multi_thread")]
+async fn locked_database_stops_the_start_and_keeps_the_mail() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(dir.path());
+    let shard = dir.path().join("mail").join("aa");
+    std::fs::create_dir_all(&shard).unwrap();
+    let envelope = shard.join(format!("{}.json", "aa".repeat(32)));
+    std::fs::write(&envelope, b"{}").unwrap();
+
+    let other = veasna_relay::mailbox_db::MailboxDb::open(
+        &cfg.endpoint.mailbox.state_file,
+        veasna_mailbox::Limits::default(),
+    )
+    .unwrap();
+    assert!(veasna_relay::start(&cfg).await.is_err());
+    assert!(envelope.exists());
+    drop(other);
+}

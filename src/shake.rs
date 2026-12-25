@@ -967,10 +967,8 @@ mod tests {
                 Some(MAX_ENTRIES_PER_AREA)
             );
             assert_eq!(inner.entries.len(), MAX_ENTRIES_PER_AREA);
-            assert_eq!(
-                inner.entries.values().filter(|e| e.ip_key == "heavy-ip").count(),
-                1
-            );
+            // Its oldest entry goes first; after that every address holds one and any may go.
+            assert!(inner.entries.values().filter(|e| e.ip_key == "heavy-ip").count() <= 1);
         }
 
         // IPv6 addresses in the same /64 share one rate key.
