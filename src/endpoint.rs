@@ -373,6 +373,9 @@ pub async fn spawn(
         )?;
         m.set_status_cache_max(guard.status_cache_max_entries());
         m.set_guard(guard.clone());
+        if let Some(mesh) = &m.mesh {
+            mesh.set_idle_close_secs(cfg.presence.idle_close_peer_secs);
+        }
         m.trace = crate::trace::Trace::open(&cfg.trace, &hex(key.public().as_bytes()));
         Some(Arc::new(m))
     } else {
