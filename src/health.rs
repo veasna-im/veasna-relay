@@ -22,11 +22,12 @@ use crate::{
     reload::{ReloadSnapshot, ReloadStats},
 };
 
-/// Shared state read by the health handler.
-#[derive(Debug, Clone)]
+/// Shared state read by the health and stats handler.
+#[derive(Clone)]
 pub struct HealthState {
     pub access: Arc<RelayAccess>,
     pub reload: Arc<ReloadStats>,
+    pub stats: Arc<crate::stats::StatsHub>,
     pub tls: bool,
     pub quic: bool,
 }
@@ -53,11 +54,27 @@ impl HealthState {
         };
         serde_json::to_string(&h).unwrap_or_else(|_| "{\"status\":\"ok\"}".into())
     }
+    fn stats_body(&self) -> (StatusCode, String) {
+        match self.stats.now() {
+            Some(now) => (
+                StatusCode::OK,
+                serde_json::to_string(&now).unwrap_or_else(|_| "{}".into()),
+            ),
+            None => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{\"error\":\"stats not ready\"}".into(),
+            ),
+        }
+    }
 }
 
 fn respond(state: &HealthState, req: &Request<Incoming>) -> Response<Full<Bytes>> {
     let (status, ctype, body) = match (req.method(), req.uri().path()) {
         (&Method::GET | &Method::HEAD, "/healthz") => (StatusCode::OK, "application/json", state.body()),
+        (&Method::GET | &Method::HEAD, "/stats") => {
+            let (st, b) = state.stats_body();
+            (st, "application/json", b)
+        }
         (&Method::GET | &Method::HEAD, _) => (StatusCode::NOT_FOUND, "text/plain", "not found\n".into()),
         _ => (
             StatusCode::METHOD_NOT_ALLOWED,

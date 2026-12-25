@@ -43,6 +43,19 @@ pub struct FileStore {
 }
 
 impl FileStore {
+    /// Cached file count and total bytes held in memory.
+    pub fn mem_stats(&self) -> crate::subsystem_stats::FilesMemStats {
+        let map = self.entries.read().unwrap_or_else(|p| p.into_inner());
+        let bytes: u64 = map
+            .values()
+            .map(|e| (e.body.len() + e.etag.len() + 64) as u64)
+            .sum();
+        crate::subsystem_stats::FilesMemStats {
+            entries: map.len(),
+            bytes,
+        }
+    }
+
     pub fn get(&self, path: &str) -> Option<FileEntry> {
         self.entries
             .read()

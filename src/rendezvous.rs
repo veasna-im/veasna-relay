@@ -143,6 +143,28 @@ pub struct Rendezvous {
 }
 
 impl Rendezvous {
+    /// Entry counts and estimated heap bytes held in memory.
+    pub fn mem_stats(&self) -> crate::subsystem_stats::RendezvousMemStats {
+        let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let slots = st.slots.len();
+        let queued_bytes: u64 = st
+            .slots
+            .values()
+            .map(|s| {
+                s.to_creator.iter().map(|m| m.len() as u64).sum::<u64>()
+                    + s.to_joiner.iter().map(|m| m.len() as u64).sum::<u64>()
+                    + 256
+            })
+            .sum();
+        let rate_entries = st.opens.len() + st.joins.len();
+        let estimated_bytes = queued_bytes.saturating_add((rate_entries as u64).saturating_mul(96));
+        crate::subsystem_stats::RendezvousMemStats {
+            slots,
+            rate_entries,
+            estimated_bytes,
+        }
+    }
+
     pub fn new(cfg: &RendezvousSection) -> Self {
         let (first, last) = cfg.slot_range().unwrap_or((0, 999));
         Rendezvous {

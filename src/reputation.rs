@@ -135,6 +135,25 @@ pub struct RepService {
 }
 
 impl RepService {
+    /// Entry counts and estimated heap bytes held by the ledger and rate guard.
+    pub fn mem_stats(&self) -> crate::subsystem_stats::ReputationMemStats {
+        let (ledger_entries, ledger_bytes) = self
+            .ledger
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .mem_estimate();
+        let rate_entries = {
+            let g = self.guard.lock().unwrap_or_else(|p| p.into_inner());
+            g.windows.len() + g.blocked.len() + g.recalcs.len()
+        };
+        let estimated_bytes = ledger_bytes.saturating_add((rate_entries as u64).saturating_mul(96));
+        crate::subsystem_stats::ReputationMemStats {
+            ledger_entries,
+            rate_entries,
+            estimated_bytes,
+        }
+    }
+
     /// Opens the ledger from its snapshot (or empty). Stamps and names are signed with the
     /// endpoint's key.
     pub fn open(cfg: &ReputationSection, key: &SecretKey) -> Self {

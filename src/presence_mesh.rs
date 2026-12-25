@@ -88,6 +88,24 @@ impl PresenceMesh {
         let _ = self.client.set(client);
     }
 
+    /// Peer count, currently warm peer sessions, and estimated heap bytes.
+    pub fn mem_stats(&self) -> crate::subsystem_stats::PresenceMeshMemStats {
+        let peers = self.peers.len();
+        let warm_sessions = self
+            .peers
+            .iter()
+            .filter(|p| p.session.try_lock().is_ok_and(|g| g.is_some()))
+            .count();
+        let estimated_bytes = (peers as u64)
+            .saturating_mul(256)
+            .saturating_add((warm_sessions as u64).saturating_mul(4096));
+        crate::subsystem_stats::PresenceMeshMemStats {
+            peers,
+            warm_sessions,
+            estimated_bytes,
+        }
+    }
+
     async fn client(&self) -> Result<&Endpoint> {
         self.client
             .get()

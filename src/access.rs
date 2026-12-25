@@ -145,6 +145,8 @@ pub struct RelayAccess {
     refused_log: Mutex<HashMap<EndpointId, (u64, std::time::Instant)>>,
     /// Strikes per endpoint refused at the connection limit, and when the last one was.
     strikes: Mutex<HashMap<EndpointId, (u32, std::time::Instant)>>,
+    /// Admitted relay connection handshakes (rolling rate + cumulative total).
+    handshakes: crate::subsystem_stats::RateCounter,
     /// Refusals being held back right now (see [`tarpit_delay`]).
     held: AtomicUsize,
     /// Trust `X-Forwarded-For` (set by our own front or a proxy the operator runs).
@@ -165,6 +167,7 @@ impl RelayAccess {
             over_capacity: AtomicU64::new(0),
             refused_log: Mutex::new(HashMap::new()),
             strikes: Mutex::new(HashMap::new()),
+            handshakes: crate::subsystem_stats::RateCounter::new(),
             held: AtomicUsize::new(0),
             trust_forwarded: AtomicBool::new(false),
         }
@@ -276,6 +279,7 @@ impl RelayAccess {
         *live.per_endpoint.entry(id).or_insert(0) += 1;
         drop(live);
         self.allowed.fetch_add(1, Ordering::Relaxed);
+        self.handshakes.record();
         Access::Allow
     }
 
@@ -322,6 +326,47 @@ impl RelayAccess {
             allowed_total: self.allowed.load(Ordering::Relaxed),
             denied_total: self.denied.load(Ordering::Relaxed),
             over_capacity_total: self.over_capacity.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Whether `id` is an own or allowlisted Tier 0 endpoint.
+    pub fn is_tier0(&self, id: &EndpointId) -> bool {
+        if self.own.lock().unwrap_or_else(|p| p.into_inner()).contains(id) {
+            return true;
+        }
+        matches!(self.mode, AccessMode::Allowlist) && self.list.contains(id)
+    }
+
+    /// Cumulative relay connection handshakes and rolling per-second rate.
+    pub fn handshake_stats(&self) -> (u64, f64) {
+        (self.handshakes.total(), self.handshakes.per_sec())
+    }
+
+    /// Entry counts and estimated heap bytes across access-control maps.
+    pub fn mem_stats(&self) -> crate::subsystem_stats::AccessMemStats {
+        let list_entries = self.list.len();
+        let blocked_entries = self.blocked.read().unwrap_or_else(|p| p.into_inner()).len();
+        let (per_endpoint_entries, ips_entries) = {
+            let live = self.live.lock().unwrap_or_else(|p| p.into_inner());
+            (live.per_endpoint.len(), live.ips.len())
+        };
+        let refused_log_entries = self.refused_log.lock().unwrap_or_else(|p| p.into_inner()).len();
+        let strikes_entries = self.strikes.lock().unwrap_or_else(|p| p.into_inner()).len();
+        let estimated_bytes = (list_entries as u64)
+            .saturating_mul(48)
+            .saturating_add((blocked_entries as u64).saturating_mul(48))
+            .saturating_add((per_endpoint_entries as u64).saturating_mul(56))
+            .saturating_add((ips_entries as u64).saturating_mul(64))
+            .saturating_add((refused_log_entries as u64).saturating_mul(64))
+            .saturating_add((strikes_entries as u64).saturating_mul(64));
+        crate::subsystem_stats::AccessMemStats {
+            list_entries,
+            blocked_entries,
+            per_endpoint_entries,
+            ips_entries,
+            refused_log_entries,
+            strikes_entries,
+            estimated_bytes,
         }
     }
 }

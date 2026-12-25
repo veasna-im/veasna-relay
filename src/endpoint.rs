@@ -211,6 +211,8 @@ pub struct EndpointHandle {
     /// Open sessions are the permits taken from this semaphore of `max_sessions`.
     pub sessions: Arc<Semaphore>,
     pub max_sessions: usize,
+    /// Active session counts by tier, `watch` count, and endpoint handshake rate.
+    pub session_tracker: Arc<crate::subsystem_stats::SessionTracker>,
     rep_tasks: Vec<JoinHandle<()>>,
     task: JoinHandle<()>,
     saver: Option<JoinHandle<()>>,
@@ -444,6 +446,8 @@ pub async fn spawn(
     let max_sessions = cfg.max_sessions.max(1);
     let sessions = Arc::new(Semaphore::new(max_sessions));
     let sessions_out = sessions.clone();
+    let session_tracker = Arc::new(crate::subsystem_stats::SessionTracker::new());
+    let session_tracker_out = session_tracker.clone();
     let ad = admin.clone();
     let mb = mailbox.clone();
     let rdv = rendezvous.clone();
@@ -460,6 +464,7 @@ pub async fn spawn(
         while let Some(incoming) = ep.accept().await {
             let access = access.clone();
             let sessions = sessions.clone();
+            let session_tracker = session_tracker.clone();
             let mb = mb.clone();
             let rdv = rdv.clone();
             let shk = shk.clone();
@@ -478,6 +483,12 @@ pub async fn spawn(
                     conn.close(2u32.into(), b"too many sessions");
                     return;
                 };
+                let tier = if access.is_tier0(&peer) {
+                    crate::subsystem_stats::SessionTier::Tier0
+                } else {
+                    crate::subsystem_stats::SessionTier::Tier2
+                };
+                let _session_guard = session_tracker.enter(tier);
                 let ctx = SessionCtx {
                     id,
                     mailbox: mb.as_deref(),
@@ -486,6 +497,7 @@ pub async fn spawn(
                     reputation: rp.as_deref(),
                     stickers: st.as_deref(),
                     admin: ad.as_deref(),
+                    session_tracker: &session_tracker,
                     client_ip: access.client_ip(&peer),
                 };
                 if let Err(e) = serve_session(&conn, idle, &ctx).await {
@@ -533,6 +545,7 @@ pub async fn spawn(
         stickers,
         sessions: sessions_out,
         max_sessions,
+        session_tracker: session_tracker_out,
         rep_tasks,
         task,
         saver,
@@ -621,6 +634,49 @@ impl MailCounters {
 }
 
 impl MailboxService {
+    /// Cumulative redb write commits and rolling per-second rate.
+    pub fn fsync_stats(&self) -> (u64, f64) {
+        self.db.fsync_stats()
+    }
+
+    /// Entry counts and estimated heap bytes across mailbox maps and caches.
+    pub fn mem_stats(&self) -> crate::subsystem_stats::MailboxMemStats {
+        let totals = self.totals();
+        let status_cache_entries = self.status_cache.lock().unwrap_or_else(|p| p.into_inner()).len();
+        let (presence_entries, presence_bytes) = self
+            .presence
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .mem_estimate();
+        let (beats_entries, beats_bytes) = self
+            .beats
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .mem_estimate();
+        let (penalty_entries, penalty_bytes) = self
+            .penalty
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .mem_estimate();
+        let estimated_bytes = (totals.mailboxes as u64)
+            .saturating_mul(512)
+            .saturating_add((totals.mail as u64).saturating_mul(256))
+            .saturating_add((status_cache_entries as u64).saturating_mul(256))
+            .saturating_add(presence_bytes)
+            .saturating_add(beats_bytes)
+            .saturating_add(penalty_bytes);
+        crate::subsystem_stats::MailboxMemStats {
+            mailboxes: totals.mailboxes,
+            mail: totals.mail,
+            mail_bytes: totals.bytes as u64,
+            status_cache_entries,
+            presence_entries,
+            beats_entries,
+            penalty_entries,
+            estimated_bytes,
+        }
+    }
+
     /// Opens the store from its snapshot (or empty). Stamps are signed with the endpoint's key.
     pub fn open(cfg: &crate::config::MailboxSection, key: &SecretKey) -> Result<Self> {
         Self::open_with(cfg, key, "", &[])
@@ -1475,6 +1531,7 @@ struct SessionCtx<'a> {
     reputation: Option<&'a RepService>,
     stickers: Option<&'a crate::stickers::StickerService>,
     admin: Option<&'a crate::admin::AdminService>,
+    session_tracker: &'a Arc<crate::subsystem_stats::SessionTracker>,
     /// Where the client connected from, when the relay knows (trusted front).
     client_ip: Option<std::net::IpAddr>,
 }
@@ -1893,6 +1950,7 @@ async fn serve_session(
                                 "register or delegate each mailbox in this session first",
                             )
                         } else {
+                            let _watch_guard = ctx.session_tracker.enter_watch();
                             let deadline = tokio::time::Instant::now()
                                 + Duration::from_millis(wait_ms.min(proto::MAX_WAIT_MS));
                             loop {
