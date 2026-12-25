@@ -424,6 +424,10 @@ pub struct PresenceSection {
     /// `"<endpoint id>@<relay url>"`. This relay may be listed too (it is skipped).
     #[serde(default)]
     pub peers: Vec<String>,
+    /// Global budget for forwarded lookups received from peer relays per minute (default `0` = off).
+    /// When exceeded, answers `rate_limited` ("try again later") rather than empty/offline.
+    #[serde(default)]
+    pub max_forwarded_lookups_per_min: u32,
 }
 
 /// `[endpoint.reputation]` — what a relay in the signed relay list keeps for reputation.

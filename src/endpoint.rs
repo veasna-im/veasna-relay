@@ -373,6 +373,7 @@ pub async fn spawn(
         )?;
         m.set_status_cache_max(guard.status_cache_max_entries());
         m.set_guard(guard.clone());
+        m.set_max_forwarded_lookups_per_min(cfg.presence.max_forwarded_lookups_per_min);
         m.trace = crate::trace::Trace::open(&cfg.trace, &hex(key.public().as_bytes()));
         Some(Arc::new(m))
     } else {
@@ -596,6 +597,10 @@ pub struct MailboxService {
     status_cache_max: usize,
     /// Optional memory guardrail (sheds presence_mesh forwarding at Critical pressure).
     guard: Option<Arc<crate::guardrails::MemoryGuard>>,
+    /// Global forwarded-lookup budget per minute from peer relays (0 = unlimited).
+    max_forwarded_lookups_per_min: u32,
+    /// `(minute_bucket, count)` for forwarded lookups from peer relays.
+    forwarded_lookup_window: Mutex<(i64, u32)>,
     /// When the "nearly full" warning was last logged (ms).
     full_warned_ms: std::sync::atomic::AtomicI64,
 }
@@ -651,6 +656,30 @@ impl MailboxService {
     /// Attaches the shared memory guardrail.
     pub fn set_guard(&mut self, guard: Arc<crate::guardrails::MemoryGuard>) {
         self.guard = Some(guard);
+    }
+
+    /// Sets the global per-minute budget for forwarded lookups received from peer relays (0 = off).
+    pub fn set_max_forwarded_lookups_per_min(&mut self, limit: u32) {
+        self.max_forwarded_lookups_per_min = limit;
+    }
+
+    fn allow_forwarded_lookup(&self, now_ms: i64) -> bool {
+        if self.max_forwarded_lookups_per_min == 0 {
+            return true;
+        }
+        let minute = now_ms / 60_000;
+        let mut w = self
+            .forwarded_lookup_window
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if w.0 != minute {
+            *w = (minute, 0);
+        }
+        if w.1 >= self.max_forwarded_lookups_per_min {
+            return false;
+        }
+        w.1 += 1;
+        true
     }
 
     fn should_shed_mesh(&self) -> bool {
@@ -771,6 +800,8 @@ impl MailboxService {
             status_cache: Mutex::new(std::collections::HashMap::new()),
             status_cache_max: 4096,
             guard: None,
+            max_forwarded_lookups_per_min: 0,
+            forwarded_lookup_window: Mutex::new((0, 0)),
             full_warned_ms: std::sync::atomic::AtomicI64::new(0),
         })
     }
@@ -1093,9 +1124,18 @@ impl MailboxService {
             })
             .unwrap_or_default()
         };
-        if !self.mesh_peers.contains(&asker.to_lowercase())
-            && !self.presence().allow(&format!("ep:{asker}"), now)
-        {
+        let is_mesh_peer = self.mesh_peers.contains(&asker.to_lowercase());
+        if is_mesh_peer {
+            if !self.allow_forwarded_lookup(now) {
+                self.counters
+                    .lookups_rate_limited
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return err(
+                    "rate_limited",
+                    "too many forwarded lookups; try again in a minute",
+                );
+            }
+        } else if !self.presence().allow(&format!("ep:{asker}"), now) {
             self.counters
                 .lookups_rate_limited
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2029,6 +2069,9 @@ async fn serve_session(
                                 } else {
                                     mb.presence()
                                         .announce(&m, dev, &endpoint_id, &caps, &home, ctx.id, now);
+                                    if let Some(mesh) = &mb.mesh {
+                                        mesh.invalidate(&m);
+                                    }
                                     announced = true;
                                 }
                                 serde_json::to_value(MailboxFrame::Announced {
