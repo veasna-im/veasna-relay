@@ -225,19 +225,19 @@ impl RepService {
     }
 
     pub fn save(&self) {
-        let snap = {
-            let mut l = self.lock();
-            if !l.is_dirty() {
-                return;
-            }
-            l.snapshot()
+        // Clone the ledger under the mutex, then serialize JSON and write to disk outside
+        // the lock so concurrent reputation reads/writes never stall on snapshot I/O.
+        let Some(snap_ledger) = self.lock().take_snapshot_clone() else {
+            return;
         };
+        let snap = snap_ledger.to_snapshot_bytes();
         let tmp = self.state_file.with_extension("json.tmp");
         if let Some(dir) = self.state_file.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
         if let Err(e) = std::fs::write(&tmp, &snap).and_then(|_| std::fs::rename(&tmp, &self.state_file)) {
             tracing::warn!("cannot save {}: {e}", self.state_file.display());
+            self.lock().mark_dirty();
         }
     }
 
@@ -584,14 +584,10 @@ impl RepService {
         })
     }
 
-    /// Pulls the ledger from one peer relay (`"<id>@<url>"`), applying every record.
-    async fn pull(&self, client: &Endpoint, peer: &str) -> Result<usize> {
-        let (id, url) = peer.split_once('@').ok_or_else(|| anyhow!("bad peer {peer}"))?;
-        let key = mhex::decode_array::<32>(id).ok_or_else(|| anyhow!("bad peer id"))?;
-        let url: RelayUrl = crate::endpoint::peer_relay_url(url).ok_or_else(|| anyhow!("bad peer url"))?;
+    async fn open_peer(&self, client: &Endpoint, peer: &RepPeer) -> Result<crate::endpoint::KeepAlive> {
         let target = EndpointAddr {
-            id: PublicKey::from_bytes(&key)?,
-            addrs: [TransportAddr::Relay(url)].into(),
+            id: peer.id,
+            addrs: [TransportAddr::Relay(peer.url.clone())].into(),
         };
         let conn = tokio::time::timeout(
             Duration::from_secs(15),
@@ -599,7 +595,10 @@ impl RepService {
         )
         .await
         .context("connect timed out")??;
-        let mut s = crate::endpoint::KeepAlive::open_v(conn, proto::MAILBOX_VERSION).await?;
+        crate::endpoint::KeepAlive::open_v(conn, proto::MAILBOX_VERSION).await
+    }
+
+    async fn pull_on_session(&self, s: &mut crate::endpoint::KeepAlive, id: &str) -> Result<usize> {
         let mut applied = 0;
         for _ in 0..200 {
             let since = self.lock().cursor(id);
@@ -624,8 +623,31 @@ impl RepService {
                 break;
             }
         }
-        s.conn.close(0u32.into(), b"bye");
         Ok(applied)
+    }
+
+    /// Pulls the ledger from one peer relay over its kept warm session (opened on demand and
+    /// retried once with a fresh session if the peer closed it while idle).
+    async fn pull_peer(&self, client: &Endpoint, peer: &RepPeer) -> Result<usize> {
+        let mut slot = peer.session.lock().await;
+        for attempt in 0..2 {
+            if slot.is_none() {
+                *slot = Some(self.open_peer(client, peer).await?);
+            }
+            let Some(s) = slot.as_mut() else {
+                return Err(anyhow!("unreachable"));
+            };
+            match self.pull_on_session(s, &peer.id_hex).await {
+                Ok(applied) => return Ok(applied),
+                Err(e) => {
+                    *slot = None;
+                    if attempt == 1 {
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        Err(anyhow!("unreachable"))
     }
 
     /// The peer relays' URLs (for the shared peer client endpoint).
@@ -648,8 +670,25 @@ impl RepService {
             .collect()
     }
 
-    /// Starts the background work: upkeep, and sync with the peers over `client` (the relay's
-    /// one peer client endpoint; `None`: no sync).
+    fn parsed_peers(&self) -> Vec<RepPeer> {
+        self.peers()
+            .into_iter()
+            .filter_map(|peer| {
+                let (id, url) = peer.split_once('@')?;
+                let id_hex = id.trim().to_lowercase();
+                let key = mhex::decode_array::<32>(&id_hex)?;
+                Some(RepPeer {
+                    id: PublicKey::from_bytes(&key).ok()?,
+                    id_hex,
+                    url: crate::endpoint::peer_relay_url(url)?,
+                    session: tokio::sync::Mutex::new(None),
+                })
+            })
+            .collect()
+    }
+
+    /// Starts the background work: upkeep (on blocking pool), and sync with the peers over
+    /// `client` (the relay's one peer client endpoint; `None`: no sync) reusing warm sessions.
     pub fn spawn(self: &Arc<Self>, client: Option<Endpoint>) -> Vec<JoinHandle<()>> {
         let mut tasks = Vec::new();
         let me = self.clone();
@@ -657,27 +696,32 @@ impl RepService {
             let mut t = tokio::time::interval(Duration::from_secs(30));
             loop {
                 t.tick().await;
-                me.tick();
+                let svc = me.clone();
+                let _ = tokio::task::spawn_blocking(move || svc.tick()).await;
             }
         }));
-        let peers = self.peers();
+        let peers = self.parsed_peers();
         let Some(client) = client.filter(|_| !peers.is_empty()) else {
             return tasks;
         };
         let me = self.clone();
         let every = Duration::from_secs(self.cfg.sync_secs.max(10));
+        let max_per_sync = self.cfg.max_peers_per_sync;
         tasks.push(tokio::spawn(async move {
             let mut t = tokio::time::interval(every);
+            let mut cursor = 0usize;
             loop {
                 t.tick().await;
-                for p in &peers {
-                    match me.pull(&client, p).await {
+                let indices = select_sync_indices(peers.len(), max_per_sync, &mut cursor);
+                for idx in indices {
+                    let p = &peers[idx];
+                    match me.pull_peer(&client, p).await {
                         Ok(n) if n > 0 => {
-                            tracing::info!(peer = %&p[..8.min(p.len())], records = n, "reputation synced")
+                            tracing::info!(peer = %&p.id_hex[..8.min(p.id_hex.len())], records = n, "reputation synced")
                         }
                         Ok(_) => {}
                         Err(e) => {
-                            tracing::debug!(peer = %&p[..8.min(p.len())], "reputation sync failed: {e:#}")
+                            tracing::debug!(peer = %&p.id_hex[..8.min(p.id_hex.len())], "reputation sync failed: {e:#}")
                         }
                     }
                 }
@@ -697,5 +741,59 @@ impl RepService {
     /// Writes the snapshot (on shutdown).
     pub fn shutdown(&self) {
         self.save();
+    }
+}
+
+struct RepPeer {
+    id_hex: String,
+    id: PublicKey,
+    url: RelayUrl,
+    session: tokio::sync::Mutex<Option<crate::endpoint::KeepAlive>>,
+}
+
+/// Picks up to `max_per_sync` peer indices for this sync tick, rotating `cursor` across ticks
+/// (`max_per_sync == 0` selects every peer).
+fn select_sync_indices(total: usize, max_per_sync: usize, cursor: &mut usize) -> Vec<usize> {
+    if total == 0 {
+        return Vec::new();
+    }
+    if max_per_sync == 0 || max_per_sync >= total {
+        return (0..total).collect();
+    }
+    let start = *cursor % total;
+    let out: Vec<usize> = (0..max_per_sync).map(|i| (start + i) % total).collect();
+    *cursor = (start + max_per_sync) % total;
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn select_sync_indices_rotates_bounded_subset() {
+        let mut cursor = 0;
+        assert_eq!(select_sync_indices(5, 0, &mut cursor), vec![0, 1, 2, 3, 4]);
+        assert_eq!(select_sync_indices(5, 2, &mut cursor), vec![0, 1]);
+        assert_eq!(select_sync_indices(5, 2, &mut cursor), vec![2, 3]);
+        assert_eq!(select_sync_indices(5, 2, &mut cursor), vec![4, 0]);
+        assert_eq!(select_sync_indices(5, 2, &mut cursor), vec![1, 2]);
+    }
+
+    #[test]
+    fn off_lock_save_writes_snapshot_and_clears_dirty() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = ReputationSection {
+            enabled: true,
+            state_file: dir.path().join("rep.json"),
+            ..Default::default()
+        };
+        let key = SecretKey::from_bytes(&[9; 32]);
+        let svc = RepService::open(&cfg, &key);
+        svc.on_register(&[3; 32]);
+        assert!(svc.lock().is_dirty());
+        svc.save();
+        assert!(!svc.lock().is_dirty());
+        assert!(cfg.state_file.exists());
     }
 }
