@@ -179,6 +179,11 @@ impl RelayAccess {
         self.trust_forwarded.store(on, Ordering::Relaxed);
     }
 
+    /// Whether client addresses are known here (see [`Self::set_trust_forwarded`]).
+    pub fn trusts_forwarded(&self) -> bool {
+        self.trust_forwarded.load(Ordering::Relaxed)
+    }
+
     /// The address a connected endpoint came from, when known (for per-client limits).
     pub fn client_ip(&self, id: &EndpointId) -> Option<std::net::IpAddr> {
         self.live
@@ -191,7 +196,7 @@ impl RelayAccess {
 
     /// Notes where `id` connected from (`X-Forwarded-For`, when trusted).
     pub fn note_forwarded(&self, id: EndpointId, headers: &hyper::HeaderMap) {
-        if !self.trust_forwarded.load(Ordering::Relaxed) {
+        if !self.trusts_forwarded() {
             return;
         }
         let ip = headers

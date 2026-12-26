@@ -59,6 +59,7 @@ fn config(dir: &std::path::Path, shake: bool) -> Config {
     cfg.limits.client_rx_bytes_per_second = 10_000_000;
     cfg.endpoint.enabled = true;
     cfg.endpoint.secret_key_file = dir.join("endpoint.key");
+    cfg.access.trust_forwarded_for = true;
     cfg.endpoint.shake.enabled = shake;
     cfg
 }
@@ -178,7 +179,20 @@ async fn two_clients_match_when_first_waits() {
 #[tokio::test(flavor = "multi_thread")]
 async fn relay_with_shake_off_omits_feature_and_answers_unknown() {
     let dir = tempfile::tempdir().unwrap();
-    let relay = veasna_relay::start(&config(dir.path(), false)).await.unwrap();
+    assert_shake_not_offered(&config(dir.path(), false)).await;
+}
+
+/// Without client addresses everyone would share one per-IP limit, so shake stays off.
+#[tokio::test(flavor = "multi_thread")]
+async fn shake_is_not_offered_when_client_addresses_are_unknown() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config(dir.path(), true);
+    cfg.access.trust_forwarded_for = false;
+    assert_shake_not_offered(&cfg).await;
+}
+
+async fn assert_shake_not_offered(cfg: &Config) {
+    let relay = veasna_relay::start(cfg).await.unwrap();
     let url: RelayUrl = format!("http://{}", relay.http_addr().unwrap()).parse().unwrap();
 
     let (_ea, mut s) = session(&relay, &url, SecretKey::generate()).await;

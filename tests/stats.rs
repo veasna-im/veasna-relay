@@ -20,6 +20,7 @@ async fn localhost_stats_reports_subsystems_tiers_and_rates() {
     cfg.endpoint.secret_key_file = dir.path().join("endpoint.key");
     cfg.endpoint.mailbox.enabled = true;
     cfg.endpoint.mailbox.state_file = dir.path().join("mailbox.json");
+    cfg.access.trust_forwarded_for = true;
     cfg.endpoint.shake.enabled = true;
     cfg.endpoint.rendezvous.enabled = true;
     cfg.endpoint.admin.dir = dir.path().join("admin");

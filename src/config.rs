@@ -304,7 +304,8 @@ pub struct EndpointSection {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ShakeSection {
-    /// Enable ephemeral shake matching (default `false`).
+    /// Enable ephemeral shake matching (default `false`). Offered only when the relay knows its
+    /// clients' addresses: `[files] enabled` or `[access] trust_forwarded_for`.
     #[serde(default)]
     pub enabled: bool,
 }
