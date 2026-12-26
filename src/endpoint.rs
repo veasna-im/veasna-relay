@@ -390,7 +390,16 @@ pub async fn spawn(
         .rendezvous
         .enabled
         .then(|| Arc::new(Rendezvous::new(&cfg.rendezvous)));
-    let shake = cfg.shake.enabled.then(|| Arc::new(crate::shake::ShakeHub::new()));
+    // Without client addresses everyone would share one per-IP limit, so one person could block
+    // shake for the whole relay.
+    let shake_usable = access.trusts_forwarded();
+    if cfg.shake.enabled && !shake_usable {
+        tracing::warn!(
+            "shake: not offered, because this relay doesn't know its clients' addresses; use the \
+             built-in front ([files] enabled) or set [access] trust_forwarded_for behind your own proxy"
+        );
+    }
+    let shake = (cfg.shake.enabled && shake_usable).then(|| Arc::new(crate::shake::ShakeHub::new()));
     let reputation = (mailbox.is_some() && cfg.reputation.enabled)
         .then(|| Arc::new(RepService::open(&cfg.reputation, &key)));
     // One client endpoint for every call to a peer relay (presence mesh and reputation sync).

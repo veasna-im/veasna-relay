@@ -498,6 +498,10 @@ Offered with `[endpoint.shake] enabled = true` (off by default). Implements `vea
 geohash `area` (~5 km × 5 km) discover each other over temporary iroh endpoint keys without
 revealing their permanent account identity or endpoint.
 
+The relay must know its clients' addresses, through its built-in front (`[files] enabled`) or a
+trusted proxy (`[access] trust_forwarded_for = true`). Without them everyone would share one per-IP
+limit, so the relay logs a warning at start and behaves as if shake were disabled.
+
 Requires a session with a `challenge` (protocol version 2 or newer). When `[endpoint.shake]` is
 enabled without `[endpoint.mailbox]`, the relay answers `v: 2` with a `challenge` and lists
 `shake` in `features`. When disabled, `shake` is omitted from `features` and `shake` /

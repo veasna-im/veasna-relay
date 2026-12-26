@@ -97,6 +97,12 @@ http_bind = "[::]:80"
 # joins_per_client = 10
 # joins_per_minute = 120   # everyone together
 
+# Shake matching: two people who shake their phones in the same ~5 km area find each other. Kept in
+# memory for 15 s, never logged. Needs the clients' addresses for its limits: [files] enabled, or
+# [access] trust_forwarded_for behind your own proxy. Otherwise it stays off, with a warning.
+# [endpoint.shake]
+# enabled = false
+
 # Relay admin: link your messenger app to see stats and each account's mail usage and to run
 # maintenance (clear or drop a mailbox, block, reload, prune). On by default, but nobody is an
 # admin until you run `veasna-relay admin invite` on this host and open the link in your app.
