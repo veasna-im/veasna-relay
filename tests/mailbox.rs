@@ -1089,3 +1089,98 @@ async fn locked_database_stops_the_start_and_keeps_the_mail() {
     assert!(envelope.exists());
     drop(other);
 }
+
+/// Copies a running relay's data: what a hard kill (or a power cut) at this moment leaves on disk. The
+/// copies keep the files' times, which tell the relay in what order the mail came.
+#[cfg(unix)]
+fn killed_now(from: &std::path::Path) -> tempfile::TempDir {
+    fn copy(from: &std::path::Path, to: &std::path::Path) {
+        for e in std::fs::read_dir(from).unwrap().flatten() {
+            let to = to.join(e.file_name());
+            if e.path().is_dir() {
+                std::fs::create_dir_all(&to).unwrap();
+                copy(&e.path(), &to);
+            } else {
+                std::fs::copy(e.path(), &to).unwrap();
+                let written = e.metadata().unwrap().modified().unwrap();
+                let copy = std::fs::File::options().write(true).open(&to).unwrap();
+                copy.set_modified(written).unwrap();
+            }
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    copy(from, dir.path());
+    dir
+}
+
+/// Mail is saved when it is accepted, its index a little later. A relay killed in between must hand it
+/// out after the next start, also to an owner who fetched it but didn't acknowledge it yet, and mail
+/// left after that start must not get a number the owner already passed.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_killed_relay_keeps_accepted_mail_and_never_repeats_a_number() {
+    async fn start(dir: &std::path::Path) -> (veasna_relay::RunningRelay, RelayUrl, [u8; 32]) {
+        let relay = veasna_relay::start(&config(dir)).await.unwrap();
+        let url: RelayUrl = format!("http://{}", relay.http_addr().unwrap()).parse().unwrap();
+        let id = *relay.endpoint().unwrap().endpoint.id().as_bytes();
+        (relay, url, id)
+    }
+    async fn leave(s: &mut KeepAlive, tag: &str, id: u8) {
+        let put = MailboxFrame::Put {
+            envelopes: vec![envelope(id, tag)],
+            passes: vec![],
+            intros: vec![],
+        };
+        let MailboxFrame::PutResult { items } = s.mailbox(&put).await.unwrap() else {
+            panic!()
+        };
+        assert!(items[0].ok, "{:?}", items[0]);
+    }
+    async fn fetch(s: &mut KeepAlive, tag: &str, since_seq: u64, ack: &[u8]) -> (Vec<u8>, u64) {
+        let fetch = MailboxFrame::Fetch {
+            mailbox: tag.to_string(),
+            since_seq,
+            ack: ack.iter().map(|i| hex::encode(&[*i; 32])).collect(),
+        };
+        let MailboxFrame::Mail { items, next_seq, .. } = s.mailbox(&fetch).await.unwrap() else {
+            panic!()
+        };
+        let json = |i| serde_json::to_value(i).unwrap().to_string();
+        let texts: Vec<String> = items.iter().map(json).collect();
+        let is = |t: &String| (1..=9u8).find(|n| t.contains(&hex::encode(&[*n; 32]))).unwrap();
+        (texts.iter().map(is).collect(), next_seq)
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let (relay, url, id) = start(dir.path()).await;
+    let (_c, mut s) = session(&relay, &url, 2).await;
+    let (tag, _) = register(&mut s, &id, 10).await;
+    // A new mailbox is saved at once, not only with the next regular save.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    for i in 1..=3 {
+        leave(&mut s, &tag, i).await;
+    }
+    // 1 is collected and acknowledged, 2 and 3 only fetched.
+    let (got, seen) = fetch(&mut s, &tag, 0, &[]).await;
+    assert_eq!(got, [1, 2, 3]);
+    fetch(&mut s, &tag, seen, &[1]).await;
+
+    let first = killed_now(dir.path());
+    let (relay, url, id) = start(first.path()).await;
+    let (_c, mut s) = session(&relay, &url, 2).await;
+    register(&mut s, &id, 10).await;
+    let (got, seen) = fetch(&mut s, &tag, seen, &[]).await;
+    assert_eq!(got, [2, 3], "1 was collected before the kill");
+    leave(&mut s, &tag, 4).await;
+    let (got, seen) = fetch(&mut s, &tag, seen, &[2, 3]).await;
+    assert_eq!(got, [4]);
+
+    // Killed again before anything was saved.
+    let second = killed_now(first.path());
+    let (relay, url, id) = start(second.path()).await;
+    let (_c, mut s) = session(&relay, &url, 2).await;
+    register(&mut s, &id, 10).await;
+    leave(&mut s, &tag, 5).await;
+    let (got, _) = fetch(&mut s, &tag, seen, &[]).await;
+    assert_eq!(got, [4, 5]);
+}
