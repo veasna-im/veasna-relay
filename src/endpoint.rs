@@ -1371,6 +1371,7 @@ impl MailboxService {
             .collect();
         let mut out = Vec::new();
         let mut any = false;
+        let mut may_wake = Vec::new();
         {
             let mut s = self.lock();
             for e in envelopes.into_iter().take(proto::MAX_PUT) {
@@ -1381,12 +1382,11 @@ impl MailboxService {
                     .trim()
                     .to_lowercase();
                 // Wake-ups: only mail a person sees, under a contact's pass.
-                let text = |k: &str| e.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
-                let wake = self
-                    .wake
-                    .as_ref()
-                    .zip(passes.get(&id))
-                    .map(|(w, p)| (w, p, text("kind"), text("mailbox_tag").trim().to_lowercase()));
+                let text = |k: &str| e.get(k).and_then(|v| v.as_str()).unwrap_or("");
+                let wake_for = (self.wake.is_some()
+                    && passes.contains_key(&id)
+                    && text("kind") == veasna_mailbox::wake::MESSAGE_KIND)
+                    .then(|| text("mailbox_tag").trim().to_lowercase());
                 let item = match s.put_from(
                     e,
                     passes.get(&id),
@@ -1398,13 +1398,9 @@ impl MailboxService {
                 ) {
                     PutOutcome::Accepted { stamp } => {
                         any = true;
-                        if let Some((w, pass, kind, tag)) = wake {
-                            let pk = pass.pass_pub_hex.trim().to_lowercase();
-                            // The store also takes mail with a bad signature, through the request
-                            // inbox: check it here, so nobody wakes under someone else's pass.
-                            if w.rules().wants(&tag, &pk) && pass.valid_for(&id).is_some() {
-                                w.took_mail(&tag, &pk, &kind, s.last_seq(&tag));
-                            }
+                        if let Some(tag) = wake_for {
+                            let seq = s.last_seq(&tag);
+                            may_wake.push((id.clone(), tag, seq));
                         }
                         self.counters
                             .put
@@ -1434,6 +1430,18 @@ impl MailboxService {
         }
         if any {
             self.new_mail.notify_waiters();
+        }
+        // After the store is free again: wakes never hold up mail.
+        for (id, tag, seq) in may_wake {
+            let (Some(w), Some(pass)) = (&self.wake, passes.get(&id)) else {
+                continue;
+            };
+            let pk = pass.pass_pub_hex.trim().to_lowercase();
+            // The store also takes mail with a bad signature, through the request inbox: check it
+            // here, so nobody wakes under someone else's pass.
+            if w.rules().wants(&tag, &pk) && pass.valid_for(&id).is_some() {
+                w.took_mail(&tag, &pk, veasna_mailbox::wake::MESSAGE_KIND, seq);
+            }
         }
         out
     }
@@ -1785,12 +1793,25 @@ struct SessionCtx<'a> {
 /// The device that registered each mailbox of a session.
 type OwnDevices = std::collections::HashMap<String, [u8; 32]>;
 
-/// Answers `wake_set` (wake-ups, `[endpoint.wake]`).
+/// `wake_set` frames a session may send. An app sends one at its start and one when its contacts or its
+/// code change; each is compared with all others here.
+const MAX_WAKE_SETS: u32 = 20;
+const WAKE_SETS_PER: Duration = Duration::from_secs(600);
+
+/// Answers `wake_set` (wake-ups, `[endpoint.wake]`). `sent`: how many since when, in this session.
 fn wake_frame(
     mailbox: Option<&MailboxService>,
     own_dev: &OwnDevices,
+    sent: &mut (u32, std::time::Instant),
     v: serde_json::Value,
 ) -> serde_json::Value {
+    if sent.1.elapsed() >= WAKE_SETS_PER {
+        *sent = (0, std::time::Instant::now());
+    }
+    sent.0 += 1;
+    if sent.0 > MAX_WAKE_SETS {
+        return err("rate_limited", "too many wake_set frames; try again later");
+    }
     let Ok(ask) = serde_json::from_value::<veasna_mailbox::wake::WakeSet>(v) else {
         return err("invalid", "bad wake_set frame");
     };
@@ -1917,6 +1938,7 @@ async fn serve_session(
     let mut own: HashSet<String> = HashSet::new();
     // The device that registered each of `own` (presence announces it).
     let mut own_dev = OwnDevices::new();
+    let mut wake_sets = (0, std::time::Instant::now());
     let mut announced = false;
     // `delegate`: mailboxes another device let this endpoint watch (fetch, wait, ack only).
     let mut delegated: HashSet<String> = HashSet::new();
@@ -2070,7 +2092,7 @@ async fn serve_session(
                     && version >= proto::MAILBOX_VERSION
                     && v.get("t").and_then(|t| t.as_str()) == Some("wake_set") =>
             {
-                wake_frame(mailbox, &own_dev, v)
+                wake_frame(mailbox, &own_dev, &mut wake_sets, v)
             }
             Err(_)
                 if ctx.rendezvous.is_some()

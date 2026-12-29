@@ -77,6 +77,17 @@ fn a_device_that_is_awake_is_not_woken() {
 }
 
 #[test]
+fn mail_that_was_fetched_at_once_wakes_nobody() {
+    let mut w = phone();
+    let t = 10 * MINUTE;
+    w.fetched(TAG, DEV, 5);
+    message(&mut w, 5, t);
+    assert!(w.take_due(t + MINUTE).is_empty());
+    message(&mut w, 6, t);
+    assert_eq!(w.take_due(t + MINUTE).len(), 1);
+}
+
+#[test]
 fn a_frozen_app_with_an_open_connection_is_woken() {
     let mut w = phone();
     let t = 10 * MINUTE;

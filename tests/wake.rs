@@ -220,6 +220,12 @@ async fn a_message_to_a_sleeping_phone_asks_its_gateway_once() {
     );
     let e = phone.request(&wake_set(&gw)).await.unwrap();
     assert_eq!(e["on"], true, "{e}");
+    // Nobody keeps the relay busy with it.
+    let mut last = Value::Null;
+    for _ in 0..20 {
+        last = phone.request(&wake_set(&gw)).await.unwrap();
+    }
+    assert_eq!(last["code"], "rate_limited", "{last}");
     drop(phone);
 
     let (_a, mut alice) = session(&r, &url).await;

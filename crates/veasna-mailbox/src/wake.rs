@@ -417,7 +417,8 @@ impl Wakes {
         }
         let from = (tag.to_string(), String::new());
         for (key, d) in self.devices.range_mut(from..).take_while(|((t, _), _)| t == tag) {
-            if !d.reg.as_ref().is_some_and(|r| r.passes.contains(pass_pub)) {
+            // It may have fetched the mail already: this is called after the mail was taken.
+            if d.seen_seq >= seq || !d.reg.as_ref().is_some_and(|r| r.passes.contains(pass_pub)) {
                 continue;
             }
             match &mut d.pending {
