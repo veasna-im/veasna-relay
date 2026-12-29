@@ -1090,7 +1090,8 @@ async fn locked_database_stops_the_start_and_keeps_the_mail() {
     drop(other);
 }
 
-/// Copies a running relay's data: what a hard kill (or a power cut) at this moment leaves on disk.
+/// Copies a running relay's data: what a hard kill (or a power cut) at this moment leaves on disk. The
+/// copies keep the files' times, which tell the relay in what order the mail came.
 #[cfg(unix)]
 fn killed_now(from: &std::path::Path) -> tempfile::TempDir {
     fn copy(from: &std::path::Path, to: &std::path::Path) {
@@ -1101,6 +1102,9 @@ fn killed_now(from: &std::path::Path) -> tempfile::TempDir {
                 copy(&e.path(), &to);
             } else {
                 std::fs::copy(e.path(), &to).unwrap();
+                let written = e.metadata().unwrap().modified().unwrap();
+                let copy = std::fs::File::options().write(true).open(&to).unwrap();
+                copy.set_modified(written).unwrap();
             }
         }
     }
