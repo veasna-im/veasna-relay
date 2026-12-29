@@ -124,7 +124,7 @@ pub struct WakeReg {
     /// The gateway sent a wake for this device before, so its codes aren't made up.
     #[serde(default)]
     pub proven: bool,
-    /// Mail the gateway couldn't wake for yet; only filled in what [`Wakes::export`] gives.
+    /// Mail it still has to be woken for; only filled in what [`Wakes::export`] gives.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub due_seq: Option<u64>,
 }
@@ -167,6 +167,8 @@ struct Device {
     last_wake_ms: i64,
     /// The gateway couldn't send its wake yet. Kept over a restart.
     waiting: bool,
+    /// Its wake is on the way to the gateway, for mail up to here.
+    sending: Option<u64>,
     /// Sessions the device has open.
     sessions: HashSet<u64>,
 }
@@ -192,8 +194,9 @@ pub struct Wakes {
 }
 
 impl Wakes {
-    /// Restores what [`Wakes::export`] gave.
-    pub fn restore(regs: Vec<(String, String, WakeReg)>) -> Self {
+    /// Restores what [`Wakes::export`] or [`Wakes::export_all`] gave. Phones that were connected have a
+    /// moment to come back and fetch before a wake goes out.
+    pub fn restore(regs: Vec<(String, String, WakeReg)>, now: i64) -> Self {
         let mut w = Wakes::default();
         for (tag, dev, mut reg) in regs {
             let key = (tag, dev);
@@ -204,8 +207,8 @@ impl Wakes {
                 d.waiting = true;
                 d.pending = Some(Pending {
                     seq,
-                    since_ms: 0,
-                    ready_ms: 0,
+                    since_ms: now,
+                    ready_ms: now + ONLINE_GRACE_MS,
                 });
                 w.pending.insert(key);
             }
@@ -215,15 +218,25 @@ impl Wakes {
 
     /// The codes to keep, when they changed since the last call.
     pub fn export(&mut self) -> Option<Vec<(String, String, WakeReg)>> {
-        if !std::mem::take(&mut self.dirty) {
-            return None;
-        }
+        std::mem::take(&mut self.dirty).then(|| self.list(|d| d.waiting))
+    }
+
+    /// Everything, also wakes that are due soon or on their way: for a stop. While running they aren't
+    /// written down, or every message would write the file.
+    pub fn export_all(&mut self) -> Vec<(String, String, WakeReg)> {
+        self.dirty = false;
+        self.list(|_| true)
+    }
+
+    fn list(&self, with_due: impl Fn(&Device) -> bool) -> Vec<(String, String, WakeReg)> {
         let regs = self.devices.iter().filter_map(|((t, d), v)| {
             let mut r = v.reg.clone()?;
-            r.due_seq = v.pending.filter(|_| v.waiting).map(|p| p.seq);
+            r.due_seq = with_due(v)
+                .then(|| v.pending.map(|p| p.seq).max(v.sending))
+                .flatten();
             Some((t.clone(), d.clone(), r))
         });
-        Some(regs.collect())
+        regs.collect()
     }
 
     /// Saving failed: the next [`Wakes::export`] gives everything again.
@@ -355,6 +368,7 @@ impl Wakes {
         };
         d.seen_seq = since_seq;
         d.unanswered = 0;
+        d.sending = d.sending.filter(|seq| *seq > since_seq);
         if d.pending.is_some_and(|p| p.seq <= since_seq) {
             d.pending = None;
             self.pending.remove(&key);
@@ -410,6 +424,7 @@ impl Wakes {
                 continue;
             }
             d.pending = None;
+            d.sending = Some(p.seq);
             out.push(DueWake {
                 device: key.clone(),
                 gateway: reg.gateway.clone(),
@@ -429,6 +444,7 @@ impl Wakes {
         let Some(d) = self.devices.get_mut(&wake.device) else {
             return;
         };
+        d.sending = None;
         // The device gave another code meanwhile: this answer is about the old one.
         let same = d.reg.as_ref().is_some_and(|r| r.code == wake.code);
         match result {

@@ -55,6 +55,7 @@ pub struct WakeHub {
     client: reqwest::Client,
     /// Gateways that failed: (failures in a row, not before).
     resting: Mutex<HashMap<String, (u32, i64)>>,
+    saving: Mutex<()>,
     pub counters: WakeCounters,
 }
 
@@ -116,7 +117,7 @@ impl WakeHub {
             .filter(|(_, _, r)| gateways.contains(&r.gateway))
             .collect();
         let dropped = kept - regs.len();
-        let mut rules = Wakes::restore(regs);
+        let mut rules = Wakes::restore(regs, now_ms());
         if dropped > 0 {
             tracing::info!(
                 dropped,
@@ -135,6 +136,7 @@ impl WakeHub {
                 .timeout(TIMEOUT)
                 .build()?,
             resting: Mutex::new(HashMap::new()),
+            saving: Mutex::new(()),
             counters: WakeCounters::default(),
         })
     }
@@ -283,8 +285,19 @@ impl WakeHub {
     }
 
     /// Writes the codes when they changed; returns how many bytes.
-    pub fn save(&self) -> usize {
-        let Some(regs) = self.rules().export() else {
+    fn save(&self) -> usize {
+        self.save_with(|r| r.export())
+    }
+
+    /// For a stop: with the wakes that weren't sent yet.
+    pub fn save_all(&self) {
+        self.save_with(|r| Some(r.export_all()));
+    }
+
+    fn save_with(&self, regs: impl FnOnce(&mut Wakes) -> Option<Vec<(String, String, WakeReg)>>) -> usize {
+        // One at a time: at a stop the regular save may still be writing.
+        let _one = self.saving.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(regs) = regs(&mut self.rules()) else {
             return 0;
         };
         self.write(&regs).unwrap_or_else(|e| {

@@ -141,7 +141,7 @@ fn withdrawn_expired_and_restored() {
     let mut w = phone();
     let kept = w.export().unwrap();
     assert!(w.export().is_none(), "nothing changed");
-    let mut again = Wakes::restore(kept);
+    let mut again = Wakes::restore(kept, 0);
     message(&mut again, 5, 10 * MINUTE);
     assert_eq!(again.take_due(10 * MINUTE).len(), 1);
 
@@ -369,17 +369,42 @@ fn a_wake_that_waits_survives_a_restart() {
     w.export();
     let d = w.take_due(t).remove(0);
     w.answered(&d, WakeResult::Later, MINUTE, t);
-    let mut again = Wakes::restore(w.export().expect("written down"));
+    let mut again = Wakes::restore(w.export().expect("written down"), t);
     let d = again.take_due(t + MINUTE).remove(0);
     assert_eq!(d.seq, 5);
     again.answered(&d, WakeResult::Sent, 0, t + MINUTE);
-    let mut third = Wakes::restore(again.export().expect("no longer waiting"));
+    let mut third = Wakes::restore(again.export().expect("no longer waiting"), t);
     assert!(third.take_due(t + 90 * MINUTE).is_empty());
 
     // Fetched before the gateway came back: nothing is left to do.
     w.fetched(TAG, DEV, 5);
-    let mut third = Wakes::restore(w.export().expect("no longer waiting"));
+    let mut third = Wakes::restore(w.export().expect("no longer waiting"), t);
     assert!(third.take_due(t + 90 * MINUTE).is_empty());
+}
+
+/// A normal stop while a wake is held back, or on its way: the next start sends it.
+#[test]
+fn a_stop_keeps_every_wake_that_is_due() {
+    let t = 10 * MINUTE;
+    let after = |regs| {
+        let mut again = Wakes::restore(regs, t);
+        assert!(again.take_due(t).is_empty(), "a phone may come back first");
+        again.take_due(t + ONLINE_GRACE_MS)
+    };
+    let mut w = phone();
+    message(&mut w, 5, t);
+    let d = w.take_due(t).remove(0);
+    assert_eq!(after(w.export_all())[0].seq, 5, "on its way");
+    w.answered(&d, WakeResult::Sent, 0, t);
+    assert!(after(w.export_all()).is_empty(), "sent");
+
+    message(&mut w, 6, t + 1);
+    assert!(w.take_due(t + 1).is_empty(), "too soon after the last");
+    w.mark_dirty();
+    assert!(after(w.export().unwrap()).is_empty(), "not while running");
+    assert_eq!(after(w.export_all())[0].seq, 6, "held back");
+    w.fetched(TAG, DEV, 6);
+    assert!(after(w.export_all()).is_empty(), "fetched");
 }
 
 #[test]

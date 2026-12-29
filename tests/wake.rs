@@ -266,6 +266,34 @@ async fn a_code_survives_a_restart() {
     wait_for(&asked, 1).await;
 }
 
+/// The relay stops within the minute between two wakes: the second goes out after the next start.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wake_that_is_held_back_survives_a_stop() {
+    let dir = tempfile::tempdir().unwrap();
+    let (gw, asked) = gateway().await;
+    let (r, url) = relay(dir.path(), Some(&gw)).await;
+    let (_p, mut phone) = session(&r, &url).await;
+    register(&r, &mut phone).await;
+    assert_eq!(phone.request(&wake_set(&gw)).await.unwrap()["on"], true);
+    drop(phone);
+    let (_a, mut alice) = session(&r, &url).await;
+    assert!(put(&mut alice, 1, "message", pass_for(1)).await);
+    wait_for(&asked, 1).await;
+    assert!(put(&mut alice, 2, "message", pass_for(2)).await);
+    drop(alice);
+    r.shutdown().await;
+
+    let (_r, _) = relay(dir.path(), Some(&gw)).await;
+    let done = async {
+        while asked.lock().unwrap().len() < 2 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), done)
+        .await
+        .expect("the held back wake");
+}
+
 /// The operator took a gateway off the list: its saved codes aren't used, and they leave the file.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_removed_gateway_is_not_called_again() {

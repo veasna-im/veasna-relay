@@ -498,8 +498,8 @@ SHA-256(gateway address) ‖ codes (32 each))`. The gateway checks the signature
 that the code was made for this relay. It answers `{"results":["sent"|"later"|"gone",…],
 "retry_ms":…}`, one result per code: `gone` drops the code here, `later` tries again after
 `retry_ms` (1 to 60 minutes). After a failed call the relay leaves the gateway alone for 1 minute,
-then twice as long each time up to an hour. A wake that waits for the gateway survives a normal restart
-of the relay.
+then twice as long each time up to an hour. A wake that wasn't sent yet survives a normal restart of
+the relay; it then goes out after 15 s, so a phone that comes back by itself can fetch first.
 
 **What each side learns.** The gateway: that a device has mail here, and when; not from whom, how
 much or what. The relay: a code that means nothing elsewhere. Codes differ per relay, so relays

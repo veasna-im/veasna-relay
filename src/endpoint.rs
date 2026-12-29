@@ -261,7 +261,7 @@ impl EndpointHandle {
         if let Some(m) = &self.mailbox {
             m.save();
             if let Some(w) = &m.wake {
-                w.save();
+                w.save_all();
             }
         }
         if let Some(r) = &self.reputation {
