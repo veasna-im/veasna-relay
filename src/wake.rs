@@ -108,9 +108,25 @@ impl WakeHub {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(e) => return Err(e).with_context(|| format!("cannot read {}", state_file.display())),
         };
+        let gateways: Vec<String> = cfg.gateways.iter().map(|g| gateway_name(g)).collect();
+        let kept = regs.len();
+        // The operator took a gateway off the list: it isn't called again, and its codes go.
+        let regs: Vec<_> = regs
+            .into_iter()
+            .filter(|(_, _, r)| gateways.contains(&r.gateway))
+            .collect();
+        let dropped = kept - regs.len();
+        let mut rules = Wakes::restore(regs);
+        if dropped > 0 {
+            tracing::info!(
+                dropped,
+                "wake-ups: codes of gateways that aren't configured any more"
+            );
+            rules.mark_dirty();
+        }
         Ok(WakeHub {
-            rules: Mutex::new(Wakes::restore(regs)),
-            gateways: cfg.gateways.iter().map(|g| gateway_name(g)).collect(),
+            rules: Mutex::new(rules),
+            gateways,
             state_file,
             seed: key.to_bytes(),
             // No redirects: a gateway can't send the relay on to another address.

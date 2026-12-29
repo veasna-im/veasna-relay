@@ -482,7 +482,8 @@ no gateway ever confirmed (`sent`) give way, the largest first. An app therefore
 every session.
 
 **The gateway's address never comes from a client.** The operator lists the gateways, and a client
-can only name one of them; the relay follows no redirect.
+can only name one of them; the relay follows no redirect. When the operator takes a gateway off the
+list, the relay drops the codes it kept for it at the next start.
 
 **When a wake is due:** the relay newly took mail of kind `message` under a listed pass whose
 signature it checked, and the device didn't fetch it. A device with an open session has 15 s to do

@@ -266,6 +266,35 @@ async fn a_code_survives_a_restart() {
     wait_for(&asked, 1).await;
 }
 
+/// The operator took a gateway off the list: its saved codes aren't used, and they leave the file.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removed_gateway_is_not_called_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let (old, asked) = gateway().await;
+    let (r, url) = relay(dir.path(), Some(&old)).await;
+    let (_p, mut phone) = session(&r, &url).await;
+    register(&r, &mut phone).await;
+    assert_eq!(phone.request(&wake_set(&old)).await.unwrap()["on"], true);
+    drop(phone);
+    r.shutdown().await;
+    let file = dir.path().join("wake.json");
+    let has_code = || {
+        std::fs::read_to_string(&file)
+            .unwrap()
+            .contains(&hex::encode(&CODE))
+    };
+    assert!(has_code());
+
+    let (new, other) = gateway().await;
+    let (r, url) = relay(dir.path(), Some(&new)).await;
+    let (_a, mut alice) = session(&r, &url).await;
+    assert!(put(&mut alice, 1, "message", pass_for(1)).await);
+    tokio::time::sleep(QUIET).await;
+    assert_eq!(asked.lock().unwrap().len() + other.lock().unwrap().len(), 0);
+    r.shutdown().await;
+    assert!(!has_code());
+}
+
 /// A power cut can leave half a file: the codes in it are lost, the feature isn't.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_damaged_file_is_set_aside() {
