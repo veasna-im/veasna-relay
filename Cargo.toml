@@ -52,7 +52,7 @@ qrcode = { version = "0.15", default-features = false }
 libc = "0.2"
 
 [dependencies.mimalloc]
-version = "0.1"
+version = "3.7"
 default-features = false
 
 [dev-dependencies]
