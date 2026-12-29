@@ -266,6 +266,19 @@ async fn a_code_survives_a_restart() {
     wait_for(&asked, 1).await;
 }
 
+/// A power cut can leave half a file: the codes in it are lost, the feature isn't.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_damaged_file_is_set_aside() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("wake.json"), "[[\"aa").unwrap();
+    let (gw, _) = gateway().await;
+    let (r, url) = relay(dir.path(), Some(&gw)).await;
+    let (_p, mut phone) = session(&r, &url).await;
+    register(&r, &mut phone).await;
+    assert_eq!(phone.request(&wake_set(&gw)).await.unwrap()["on"], true);
+    assert!(dir.path().join("wake.json.bad").exists());
+}
+
 /// Turning wake-ups off again (or going back to a version without them) loses no mail: the mailbox
 /// is kept as it always was, and the codes are in a file of their own.
 #[tokio::test(flavor = "multi_thread")]

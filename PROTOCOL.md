@@ -476,7 +476,10 @@ waits, and the gateway sends an **empty** push; the app then opens a session her
 | relay → client | `{"t":"wake_state","mailbox":"…","on":true,"reason":""}` | `on: false` with `reason` `gateway` (not one of the operator's) or `invalid` |
 
 Only for a mailbox that the device registered itself in this session (else `forbidden`). At most 4
-devices of a mailbox. A code that another device here uses is refused, so a stolen one is no use. A code not given again for 30 days is dropped.
+devices of a mailbox. A code that another device here uses is refused, so a stolen one is no use. A code not given again for 30 days is
+dropped. The relay keeps a limited number of codes and passes; when it is full, registrations whose code
+no gateway ever confirmed (`sent`) give way, the largest first. An app therefore gives its code in
+every session.
 
 **The gateway's address never comes from a client.** The operator lists the gateways, and a client
 can only name one of them; the relay follows no redirect.
@@ -494,7 +497,8 @@ SHA-256(gateway address) ‖ codes (32 each))`. The gateway checks the signature
 that the code was made for this relay. It answers `{"results":["sent"|"later"|"gone",…],
 "retry_ms":…}`, one result per code: `gone` drops the code here, `later` tries again after
 `retry_ms` (1 to 60 minutes). After a failed call the relay leaves the gateway alone for 1 minute,
-then twice as long each time up to an hour.
+then twice as long each time up to an hour. A wake that waits for the gateway survives a normal restart
+of the relay.
 
 **What each side learns.** The gateway: that a device has mail here, and when; not from whom, how
 much or what. The relay: a code that means nothing elsewhere. Codes differ per relay, so relays

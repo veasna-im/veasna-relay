@@ -32,7 +32,10 @@ const MAX_DELAY_MS: i64 = 3_000;
 /// Wait after a failed call to a gateway: this, doubled each time up to an hour.
 const FIRST_RETRY_MS: i64 = 60_000;
 const LAST_RETRY_MS: i64 = 3_600_000;
+/// The codes are written down at most this often, and a long file more rarely ([`SAVE_BYTES_PER_SEC`]).
 const SAVE_EVERY_MS: i64 = 30_000;
+/// Changes make the relay write no more than this on average, whatever clients do.
+const SAVE_BYTES_PER_SEC: i64 = 4096;
 
 /// Wakes since start (no per-device numbers).
 #[derive(Debug, Default)]
@@ -53,6 +56,10 @@ pub struct WakeHub {
     /// Gateways that failed: (failures in a row, not before).
     resting: Mutex<HashMap<String, (u32, i64)>>,
     pub counters: WakeCounters,
+}
+
+fn save_wait_ms(bytes: usize) -> i64 {
+    (bytes as i64 * 1000 / SAVE_BYTES_PER_SEC).max(SAVE_EVERY_MS)
 }
 
 /// `https://host/` and `https://host` are the same gateway.
@@ -88,8 +95,16 @@ impl WakeHub {
             .clone()
             .unwrap_or_else(|| mailbox_file.with_file_name("wake.json"));
         let regs: Vec<(String, String, WakeReg)> = match std::fs::read(&state_file) {
-            Ok(raw) => serde_json::from_slice(&raw)
-                .with_context(|| format!("cannot read {}", state_file.display()))?,
+            Ok(raw) => match serde_json::from_slice(&raw) {
+                Ok(regs) => regs,
+                // Damaged: phones give their codes again, so start without them.
+                Err(e) => {
+                    let aside = state_file.with_extension("json.bad");
+                    tracing::warn!("{} is damaged, set aside: {e}", state_file.display());
+                    std::fs::rename(&state_file, aside)?;
+                    Vec::new()
+                }
+            },
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(e) => return Err(e).with_context(|| format!("cannot read {}", state_file.display())),
         };
@@ -144,17 +159,18 @@ impl WakeHub {
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_secs(1));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            let mut saved = now_ms();
+            let mut save_at = now_ms() + SAVE_EVERY_MS;
             loop {
                 tick.tick().await;
                 me.send_due(now_ms()).await;
-                if now_ms() - saved >= SAVE_EVERY_MS {
-                    saved = now_ms();
-                    me.rules().prune(saved);
+                if now_ms() >= save_at {
+                    me.rules().prune(now_ms());
                     let hub = me.clone();
-                    if let Err(e) = tokio::task::spawn_blocking(move || hub.save()).await {
+                    let bytes = tokio::task::spawn_blocking(move || hub.save()).await;
+                    if let Err(e) = &bytes {
                         tracing::warn!("saving wake-up codes failed: {e}");
                     }
+                    save_at = now_ms() + save_wait_ms(bytes.unwrap_or(0));
                 }
             }
         })
@@ -250,18 +266,19 @@ impl WakeHub {
         Ok(a)
     }
 
-    /// Writes the codes when they changed.
-    pub fn save(&self) {
+    /// Writes the codes when they changed; returns how many bytes.
+    pub fn save(&self) -> usize {
         let Some(regs) = self.rules().export() else {
-            return;
+            return 0;
         };
-        if let Err(e) = self.write(&regs) {
+        self.write(&regs).unwrap_or_else(|e| {
             tracing::warn!("cannot save {}: {e:#}", self.state_file.display());
             self.rules().mark_dirty();
-        }
+            0
+        })
     }
 
-    fn write(&self, regs: &[(String, String, WakeReg)]) -> Result<()> {
+    fn write(&self, regs: &[(String, String, WakeReg)]) -> Result<usize> {
         let tmp = self.state_file.with_extension("json.tmp");
         // Left by a crash while saving; `write_private` only makes new files.
         if let Err(e) = std::fs::remove_file(&tmp)
@@ -269,8 +286,23 @@ impl WakeHub {
         {
             return Err(e.into());
         }
-        crate::endpoint::write_private(&tmp, &serde_json::to_string(regs)?)?;
+        let text = serde_json::to_string(regs)?;
+        crate::endpoint::write_private(&tmp, &text)?;
+        // On the disk before it takes the old one's place, or a power cut leaves half a file.
+        std::fs::OpenOptions::new().append(true).open(&tmp)?.sync_all()?;
         std::fs::rename(&tmp, &self.state_file)?;
-        Ok(())
+        Ok(text.len())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_long_file_is_written_rarely() {
+        assert_eq!(save_wait_ms(0), SAVE_EVERY_MS);
+        assert_eq!(save_wait_ms(50_000), SAVE_EVERY_MS, "a small relay");
+        assert!(save_wait_ms(7_000_000) > 25 * 60_000, "a full one");
     }
 }

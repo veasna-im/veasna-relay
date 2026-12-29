@@ -9,7 +9,7 @@
 //! wake due. A fetch, an acknowledgement, a sent wake or a renewed code never does, and mail that
 //! nobody fetches wakes ever more rarely.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -27,7 +27,7 @@ pub const MAX_CODES: usize = 100;
 pub const MAX_WAKE_PASSES: usize = 1000;
 /// Most devices of one mailbox that may be woken.
 pub const MAX_DEVICES: usize = 4;
-/// Most passes of all devices together (about 10 MB of memory).
+/// Most passes of all devices together (about 10 MB of memory). A device counts as one at least.
 pub const MAX_ALL_PASSES: usize = 100_000;
 /// The envelope kind a person sees. Read marks, reports and other control mail have other kinds.
 pub const MESSAGE_KIND: &str = "message";
@@ -121,6 +121,19 @@ pub struct WakeReg {
     pub code: String,
     pub passes: HashSet<String>,
     pub renewed_ms: i64,
+    /// The gateway sent a wake for this device before, so its codes aren't made up.
+    #[serde(default)]
+    pub proven: bool,
+    /// Mail the gateway couldn't wake for yet; only filled in what [`Wakes::export`] gives.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub due_seq: Option<u64>,
+}
+
+impl WakeReg {
+    /// Its share of [`MAX_ALL_PASSES`].
+    fn cost(&self) -> usize {
+        self.passes.len().max(1)
+    }
 }
 
 /// (mailbox tag, device signing key), both hex.
@@ -152,6 +165,8 @@ struct Device {
     /// Wakes sent since the device last fetched.
     unanswered: u32,
     last_wake_ms: i64,
+    /// The gateway couldn't send its wake yet. Kept over a restart.
+    waiting: bool,
     /// Sessions the device has open.
     sessions: HashSet<u64>,
 }
@@ -169,7 +184,8 @@ fn gap_ms(unanswered: u32) -> i64 {
 /// The devices that may be woken, and what is due.
 #[derive(Debug, Default)]
 pub struct Wakes {
-    devices: HashMap<DeviceKey, Device>,
+    /// In order, so the devices of one mailbox are found without a look at all others.
+    devices: BTreeMap<DeviceKey, Device>,
     /// Devices with mail to wake for.
     pending: BTreeSet<DeviceKey>,
     dirty: bool,
@@ -179,8 +195,20 @@ impl Wakes {
     /// Restores what [`Wakes::export`] gave.
     pub fn restore(regs: Vec<(String, String, WakeReg)>) -> Self {
         let mut w = Wakes::default();
-        for (tag, dev, reg) in regs {
-            w.devices.entry((tag, dev)).or_default().reg = Some(reg);
+        for (tag, dev, mut reg) in regs {
+            let key = (tag, dev);
+            let due = reg.due_seq.take();
+            let d = w.devices.entry(key.clone()).or_default();
+            d.reg = Some(reg);
+            if let Some(seq) = due {
+                d.waiting = true;
+                d.pending = Some(Pending {
+                    seq,
+                    since_ms: 0,
+                    ready_ms: 0,
+                });
+                w.pending.insert(key);
+            }
         }
         w
     }
@@ -191,7 +219,8 @@ impl Wakes {
             return None;
         }
         let regs = self.devices.iter().filter_map(|((t, d), v)| {
-            let r = v.reg.clone()?;
+            let mut r = v.reg.clone()?;
+            r.due_seq = v.pending.filter(|_| v.waiting).map(|p| p.seq);
             Some((t.clone(), d.clone(), r))
         });
         Some(regs.collect())
@@ -207,12 +236,51 @@ impl Wakes {
         self.devices.values().filter(|d| d.reg.is_some()).count()
     }
 
+    /// The devices of one mailbox.
+    fn of(&self, tag: &str) -> impl Iterator<Item = (&DeviceKey, &Device)> {
+        let from = (tag.to_string(), String::new());
+        self.devices.range(from..).take_while(move |((t, _), _)| t == tag)
+    }
+
+    /// Makes room for a registration that costs `cost` when all together are `over` the limit, or
+    /// changes nothing and says `false`. Anybody can hand in made-up codes, so what no gateway ever
+    /// confirmed gives way, the largest first; to another unconfirmed one only when it is larger.
+    fn make_room(&mut self, key: &DeviceKey, cost: usize, mut over: usize, proven: bool) -> bool {
+        let mut can: Vec<(usize, &DeviceKey)> = self
+            .devices
+            .iter()
+            .filter_map(|(k, d)| Some((k, d.reg.as_ref()?)))
+            .filter(|(k, r)| *k != key && !r.proven && (proven || r.cost() > cost))
+            .map(|(k, r)| (r.cost(), k))
+            .collect();
+        can.sort_unstable_by(|a, b| b.cmp(a));
+        let mut out = Vec::new();
+        for (c, k) in can {
+            if over == 0 {
+                break;
+            }
+            over = over.saturating_sub(c);
+            out.push(k.clone());
+        }
+        if over > 0 {
+            return false;
+        }
+        for k in out {
+            self.pending.remove(&k);
+            if let Some(d) = self.devices.get_mut(&k) {
+                (d.reg, d.pending, d.waiting) = (None, None, false);
+            }
+        }
+        true
+    }
+
     /// The device gave a code (or withdrew it with an empty one). `false`: not taken.
     pub fn set(&mut self, tag: &str, device: &str, ask: &WakeSet, now: i64) -> bool {
         let key = (tag.to_string(), device.to_string());
         if ask.code.trim().is_empty() {
-            if self.devices.get_mut(&key).is_some_and(|d| d.reg.take().is_some()) {
-                self.dirty = true;
+            if let Some(d) = self.devices.get_mut(&key) {
+                self.dirty |= d.reg.take().is_some();
+                (d.pending, d.waiting) = (None, false);
             }
             self.pending.remove(&key);
             return true;
@@ -220,7 +288,15 @@ impl Wakes {
         let Some(code) = hex::key32(&ask.code) else {
             return false;
         };
-        let (mut devices, mut passes) = (0, ask.passes.len());
+        let mut reg = WakeReg {
+            gateway: ask.gateway.clone(),
+            code,
+            passes: ask.passes.iter().filter_map(|p| hex::key32(p)).collect(),
+            renewed_ms: now,
+            proven: false,
+            due_seq: None,
+        };
+        let (mut devices, mut total) = (0, reg.cost());
         for ((t, dev), r) in self
             .devices
             .iter()
@@ -231,21 +307,21 @@ impl Wakes {
             }
             // Codes are random, so somebody else's code is a stolen one: it must not wake its owner
             // for mail to another mailbox.
-            if r.code == code {
+            if r.code == reg.code {
                 return false;
             }
             devices += usize::from(t == tag);
-            passes += r.passes.len();
+            total += r.cost();
         }
-        if devices >= MAX_DEVICES || ask.passes.len() > MAX_WAKE_PASSES || passes > MAX_ALL_PASSES {
+        if devices >= MAX_DEVICES || ask.passes.len() > MAX_WAKE_PASSES {
             return false;
         }
-        let reg = WakeReg {
-            gateway: ask.gateway.clone(),
-            code,
-            passes: ask.passes.iter().filter_map(|p| hex::key32(p)).collect(),
-            renewed_ms: now,
-        };
+        let before = self.devices.get(&key).and_then(|d| d.reg.as_ref());
+        reg.proven = before.is_some_and(|r| r.proven);
+        let over = total.saturating_sub(MAX_ALL_PASSES);
+        if over > 0 && !self.make_room(&key, reg.cost(), over, reg.proven) {
+            return false;
+        }
         let kept = &mut self.devices.entry(key).or_default().reg;
         let same = kept.as_ref().is_some_and(|r| {
             now - r.renewed_ms < RENEW_MS
@@ -282,15 +358,15 @@ impl Wakes {
         if d.pending.is_some_and(|p| p.seq <= since_seq) {
             d.pending = None;
             self.pending.remove(&key);
+            self.dirty |= std::mem::take(&mut d.waiting);
         }
     }
 
     /// Whether some device wants to be woken for mail under this pass, so its signature is worth
     /// checking.
     pub fn wants(&self, tag: &str, pass_pub: &str) -> bool {
-        self.devices
-            .iter()
-            .any(|((t, _), d)| t == tag && d.reg.as_ref().is_some_and(|r| r.passes.contains(pass_pub)))
+        self.of(tag)
+            .any(|(_, d)| d.reg.as_ref().is_some_and(|r| r.passes.contains(pass_pub)))
     }
 
     /// The relay took mail `seq` for `tag` under the (checked) pass `pass_pub`. `delay_ms`: a random
@@ -299,7 +375,8 @@ impl Wakes {
         if kind != MESSAGE_KIND {
             return;
         }
-        for (key, d) in self.devices.iter_mut().filter(|((t, _), _)| t == tag) {
+        let from = (tag.to_string(), String::new());
+        for (key, d) in self.devices.range_mut(from..).take_while(|((t, _), _)| t == tag) {
             if !d.reg.as_ref().is_some_and(|r| r.passes.contains(pass_pub)) {
                 continue;
             }
@@ -357,6 +434,11 @@ impl Wakes {
         match result {
             WakeResult::Sent => {
                 d.last_wake_ms = now;
+                self.dirty |= std::mem::take(&mut d.waiting);
+                if let Some(r) = d.reg.as_mut().filter(|r| same && !r.proven) {
+                    r.proven = true;
+                    self.dirty = true;
+                }
                 // Already fetched while the wake was on its way: nothing is unanswered.
                 if d.seen_seq < wake.seq {
                     d.unanswered = d.unanswered.saturating_add(1);
@@ -371,11 +453,11 @@ impl Wakes {
                 });
                 p.seq = p.seq.max(wake.seq);
                 p.ready_ms = p.ready_ms.max(ready_ms);
+                self.dirty |= !std::mem::replace(&mut d.waiting, true);
                 self.pending.insert(wake.device.clone());
             }
             WakeResult::Gone if same => {
-                d.reg = None;
-                d.pending = None;
+                (d.reg, d.pending, d.waiting) = (None, None, false);
                 self.pending.remove(&wake.device);
                 self.dirty = true;
             }

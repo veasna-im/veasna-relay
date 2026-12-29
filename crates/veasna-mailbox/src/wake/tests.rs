@@ -300,3 +300,97 @@ fn nobody_can_fill_the_memory() {
     }
     assert_eq!(taken, MAX_ALL_PASSES / MAX_WAKE_PASSES);
 }
+
+/// `n` made-up passes, all different.
+fn many(code: [u8; 32], n: usize) -> WakeSet {
+    let mut a = ask(0, &[]);
+    a.code = hex::encode(&code);
+    a.passes = (0..n)
+        .map(|n| {
+            let mut p = code;
+            p[..8].copy_from_slice(&(n as u64).to_be_bytes());
+            hex::encode(&p)
+        })
+        .collect();
+    a
+}
+
+/// Somebody fills the table with made-up codes: a phone still gets in, and a phone that was woken
+/// before never loses its place.
+#[test]
+fn made_up_codes_give_way() {
+    let mut w = phone();
+    message(&mut w, 5, 10 * MINUTE);
+    let d = w.take_due(10 * MINUTE).remove(0);
+    w.answered(&d, WakeResult::Sent, 0, 10 * MINUTE);
+    let big = MAX_WAKE_PASSES;
+    for i in 0..(MAX_ALL_PASSES / big) as u8 {
+        w.set(&format!("t{i}"), DEV, &many([i.wrapping_add(100); 32], big), 0);
+    }
+    assert!(w.set("rest", DEV, &many([99; 32], big - 1), 0), "now it is full");
+    let full = w.count();
+    assert!(w.set("honest", DEV, &many([50; 32], 40), 0));
+    assert_eq!(w.count(), full, "one made room");
+    assert!(w.wants(TAG, &pass(1)), "a confirmed one stays");
+    assert!(!w.set("late", DEV, &many([51; 32], big), 0), "not for an equal");
+    assert_eq!(w.count(), full);
+}
+
+/// A registration without contacts takes a place too.
+#[test]
+fn empty_lists_count() {
+    let mut w = Wakes::default();
+    for i in 0..MAX_ALL_PASSES as u32 + 5 {
+        let mut code = [0; 32];
+        code[..4].copy_from_slice(&i.to_be_bytes());
+        // Put in directly: `set` compares with all others, which is slow for this many.
+        if i < MAX_ALL_PASSES as u32 {
+            let reg = WakeReg {
+                gateway: GW.into(),
+                code: hex::encode(&code),
+                passes: HashSet::new(),
+                renewed_ms: 0,
+                proven: false,
+                due_seq: None,
+            };
+            w.devices.entry((format!("t{i}"), DEV.into())).or_default().reg = Some(reg);
+        } else {
+            assert!(!w.set(&format!("t{i}"), DEV, &many(code, 0), 0));
+        }
+    }
+}
+
+/// The gateway was down and the relay restarts: the phone is still woken, once.
+#[test]
+fn a_wake_that_waits_survives_a_restart() {
+    let mut w = phone();
+    let t = 10 * MINUTE;
+    message(&mut w, 5, t);
+    w.export();
+    let d = w.take_due(t).remove(0);
+    w.answered(&d, WakeResult::Later, MINUTE, t);
+    let mut again = Wakes::restore(w.export().expect("written down"));
+    let d = again.take_due(t + MINUTE).remove(0);
+    assert_eq!(d.seq, 5);
+    again.answered(&d, WakeResult::Sent, 0, t + MINUTE);
+    let mut third = Wakes::restore(again.export().expect("no longer waiting"));
+    assert!(third.take_due(t + 90 * MINUTE).is_empty());
+
+    // Fetched before the gateway came back: nothing is left to do.
+    w.fetched(TAG, DEV, 5);
+    let mut third = Wakes::restore(w.export().expect("no longer waiting"));
+    assert!(third.take_due(t + 90 * MINUTE).is_empty());
+}
+
+#[test]
+fn mailboxes_with_similar_names_stay_apart() {
+    let mut w = Wakes::default();
+    for (i, tag) in ["a", "aa", "ab"].iter().enumerate() {
+        assert!(w.set(tag, DEV, &ask(i as u8 + 1, &[1]), 0));
+    }
+    message(&mut w, 5, 10 * MINUTE); // for "aa"
+    let due = w.take_due(10 * MINUTE);
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].device.0, "aa");
+    assert!(!w.wants("b", &pass(1)));
+}
