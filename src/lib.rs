@@ -24,6 +24,7 @@ pub mod stats;
 pub mod stickers;
 pub mod subsystem_stats;
 pub mod trace;
+pub mod wake;
 
 pub use access::{AccessMode, RelayAccess};
 pub use config::Config;

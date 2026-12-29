@@ -463,6 +463,47 @@ file, `max_mib` (2048) in all. Writes count against the session's frame limits l
 **Nothing here can loop:** the relay sends nothing anywhere on its own, and a read only renews the
 pack it reads.
 
+### Wake-ups (`push_wake`)
+
+Off unless the relay's operator turns it on (`[endpoint.wake]`; features then include
+`"push_wake"`). A phone's app sleeps, and only the phone maker's push service can wake it. A **wake
+gateway** is a server that may use that service for the app. The relay tells the gateway that mail
+waits, and the gateway sends an **empty** push; the app then opens a session here and fetches.
+
+| Direction | Frame | Meaning |
+|---|---|---|
+| client → relay | `{"t":"wake_set","mailbox":"…","gateway":"https://…","code":"…","passes":["…"]}` | Wake this device through that gateway. `code`: 32 random bytes (hex) that the gateway made for this device and this relay. `passes`: public halves of the contact passes that may wake (at most 4,096). Replaces what the device set before; an empty `code` withdraws it |
+| relay → client | `{"t":"wake_state","mailbox":"…","on":true,"reason":""}` | `on: false` with `reason` `gateway` (not one of the operator's) or `invalid` |
+
+Only for a mailbox that the device registered itself in this session (else `forbidden`). At most 8
+devices of a mailbox. A code not given again for 30 days is dropped.
+
+**The gateway's address never comes from a client.** The operator lists the gateways, and a client
+can only name one of them; the relay follows no redirect.
+
+**When a wake is due:** the relay newly took mail of kind `message` under a listed pass whose
+signature it checked, and the device didn't fetch it. A device with an open session has 15 s to do
+so. All mail that waits shares one wake, sent after a random delay of up to 3 s. The next one
+comes no sooner than 1 minute later, and while the device doesn't fetch, after 5, 30 and then every
+60 minutes, and only for new mail.
+
+**The request:** `POST {gateway}/push/v1/wake` with
+`{"v":1,"relay":"<endpoint id>","at_ms":…,"codes":["…"],"sig":"…"}`, at most 100 codes,
+`sig = Ed25519(relay endpoint key, "veasna-wake-v1\0" ‖ relay id (32) ‖ at_ms (8 BE) ‖
+SHA-256(gateway address) ‖ codes (32 each))`. The gateway checks the signature and the time and
+that the code was made for this relay. It answers `{"results":["sent"|"later"|"gone",…],
+"retry_ms":…}`, one result per code: `gone` drops the code here, `later` tries again after
+`retry_ms` (1 to 60 minutes). After a failed call the relay leaves the gateway alone for 1 minute,
+then twice as long each time up to an hour.
+
+**What each side learns.** The gateway: that a device has mail here, and when; not from whom, how
+much or what. The relay: a code that means nothing elsewhere. Codes differ per relay, so relays
+can't match devices by them. The relay logs no code, mailbox or device.
+
+**Nothing here can loop:** a fetch, an acknowledgement, a wake and a renewed code never make a wake
+due, and neither does control mail (read marks, reports, reactions, certificates) or mail under the
+person's own pass.
+
 ## Version 3: rendezvous slots (`rendezvous`)
 
 Offered with `[endpoint.rendezvous] enabled = true`. Two apps that share a short code meet here:

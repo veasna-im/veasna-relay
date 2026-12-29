@@ -1,0 +1,276 @@
+//! `[endpoint.wake]`: asks a gateway to wake a sleeping phone when a contact left it a message
+//! (feature `push_wake`, `PROTOCOL.md` § Wake-ups). **Off by default.**
+//!
+//! The rules are in [`veasna_mailbox::wake`]; this is the part with a clock, a file and a network.
+//! A relay calls **only the gateways in its configuration**: a client names one of them and can't
+//! make the relay call any other address. Codes are kept in `wake.json` next to the mailbox (mode
+//! 0600), so a phone that sleeps through a restart can still be woken. Codes, mailboxes and devices
+//! are never logged.
+
+use std::{
+    collections::{BTreeMap, HashMap},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+
+use anyhow::{Context, Result, bail};
+use iroh::SecretKey;
+use veasna_mailbox::wake::{self, DueWake, WakeAnswer, WakeReg, WakeResult, WakeSet, Wakes};
+
+use crate::{config::WakeSection, endpoint::now_ms};
+
+/// Path on the gateway.
+pub const PATH: &str = "/push/v1/wake";
+const TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_ANSWER: usize = 64 * 1024;
+/// A wake waits up to this long, at random, before it is sent.
+const MAX_DELAY_MS: i64 = 3_000;
+/// Wait after a failed call to a gateway: this, doubled each time up to an hour.
+const FIRST_RETRY_MS: i64 = 60_000;
+const LAST_RETRY_MS: i64 = 3_600_000;
+const SAVE_EVERY_MS: i64 = 30_000;
+
+/// Wakes since start (no per-device numbers).
+#[derive(Debug, Default)]
+pub struct WakeCounters {
+    pub sent: AtomicU64,
+    pub later: AtomicU64,
+    pub gone: AtomicU64,
+    /// Calls to a gateway that failed.
+    pub failed: AtomicU64,
+}
+
+pub struct WakeHub {
+    rules: Mutex<Wakes>,
+    gateways: Vec<String>,
+    state_file: PathBuf,
+    seed: [u8; 32],
+    client: reqwest::Client,
+    /// Gateways that failed: (failures in a row, not before).
+    resting: Mutex<HashMap<String, (u32, i64)>>,
+    pub counters: WakeCounters,
+}
+
+/// `https://host/` and `https://host` are the same gateway.
+fn gateway_name(url: &str) -> String {
+    url.trim().trim_end_matches('/').to_string()
+}
+
+impl WakeHub {
+    /// `None` when the section is off, or its file can't be used (the relay runs without wakes).
+    pub fn open(cfg: &WakeSection, mailbox_file: &Path, key: &SecretKey) -> Option<Arc<Self>> {
+        if !cfg.enabled {
+            return None;
+        }
+        match Self::try_open(cfg, mailbox_file, key) {
+            Ok(h) => {
+                tracing::info!(
+                    gateways = h.gateways.len(),
+                    devices = h.rules().count(),
+                    "wake-ups on"
+                );
+                Some(Arc::new(h))
+            }
+            Err(e) => {
+                tracing::warn!("wake-ups off: {e:#}");
+                None
+            }
+        }
+    }
+
+    fn try_open(cfg: &WakeSection, mailbox_file: &Path, key: &SecretKey) -> Result<Self> {
+        let state_file = cfg
+            .state_file
+            .clone()
+            .unwrap_or_else(|| mailbox_file.with_file_name("wake.json"));
+        let regs: Vec<(String, String, WakeReg)> = match std::fs::read(&state_file) {
+            Ok(raw) => serde_json::from_slice(&raw)
+                .with_context(|| format!("cannot read {}", state_file.display()))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(e).with_context(|| format!("cannot read {}", state_file.display())),
+        };
+        Ok(WakeHub {
+            rules: Mutex::new(Wakes::restore(regs)),
+            gateways: cfg.gateways.iter().map(|g| gateway_name(g)).collect(),
+            state_file,
+            seed: key.to_bytes(),
+            // No redirects: a gateway can't send the relay on to another address.
+            client: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(TIMEOUT)
+                .build()?,
+            resting: Mutex::new(HashMap::new()),
+            counters: WakeCounters::default(),
+        })
+    }
+
+    pub(crate) fn rules(&self) -> MutexGuard<'_, Wakes> {
+        self.rules.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn resting(&self) -> MutexGuard<'_, HashMap<String, (u32, i64)>> {
+        self.resting.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Answers `wake_set` of a device that registered `ask.mailbox` in its session.
+    pub(crate) fn set(&self, device: &str, mut ask: WakeSet) -> serde_json::Value {
+        ask.gateway = gateway_name(&ask.gateway);
+        let tag = ask.mailbox.trim().to_lowercase();
+        let withdraw = ask.code.trim().is_empty();
+        let state = |on: bool, reason: &str| serde_json::json!({"t": "wake_state", "mailbox": tag, "on": on, "reason": reason});
+        if !withdraw && !self.gateways.contains(&ask.gateway) {
+            return state(false, "gateway");
+        }
+        match self.rules().set(&tag, device, &ask, now_ms()) {
+            true => state(!withdraw, ""),
+            false => state(false, "invalid"),
+        }
+    }
+
+    /// Mail was taken under a pass whose signature was checked.
+    pub(crate) fn took_mail(&self, tag: &str, pass_pub: &str, kind: &str, seq: u64) {
+        let random = SecretKey::generate().to_bytes();
+        let delay = i64::from(u16::from_le_bytes([random[0], random[1]])) % MAX_DELAY_MS;
+        self.rules().took_mail(tag, pass_pub, kind, seq, delay, now_ms());
+    }
+
+    /// Sends what is due and keeps the file up to date, until aborted.
+    pub(crate) fn spawn(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
+        let me = self.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(1));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut saved = now_ms();
+            loop {
+                tick.tick().await;
+                me.send_due(now_ms()).await;
+                if now_ms() - saved >= SAVE_EVERY_MS {
+                    saved = now_ms();
+                    me.rules().prune(saved);
+                    let hub = me.clone();
+                    if let Err(e) = tokio::task::spawn_blocking(move || hub.save()).await {
+                        tracing::warn!("saving wake-up codes failed: {e}");
+                    }
+                }
+            }
+        })
+    }
+
+    async fn send_due(&self, now: i64) {
+        let due = self.rules().take_due(now);
+        let mut by_gateway: BTreeMap<String, Vec<DueWake>> = BTreeMap::new();
+        for w in due {
+            by_gateway.entry(w.gateway.clone()).or_default().push(w);
+        }
+        for (gateway, wakes) in by_gateway {
+            for chunk in wakes.chunks(wake::MAX_CODES) {
+                self.send(&gateway, chunk).await;
+            }
+        }
+    }
+
+    async fn send(&self, gateway: &str, wakes: &[DueWake]) {
+        let now = now_ms();
+        let rest = self
+            .resting()
+            .get(gateway)
+            .map(|(_, until)| until - now)
+            .unwrap_or(0);
+        if rest > 0 {
+            return self.put_back(wakes, rest);
+        }
+        match self.call(gateway, wakes).await {
+            Ok(a) => {
+                self.resting().remove(gateway);
+                let now = now_ms();
+                let mut rules = self.rules();
+                for (w, r) in wakes.iter().zip(a.results) {
+                    let counter = match r {
+                        WakeResult::Sent => &self.counters.sent,
+                        WakeResult::Later => &self.counters.later,
+                        WakeResult::Gone => &self.counters.gone,
+                    };
+                    counter.fetch_add(1, Ordering::Relaxed);
+                    rules.answered(w, r, a.retry_ms, now);
+                }
+            }
+            Err(e) => {
+                self.counters.failed.fetch_add(1, Ordering::Relaxed);
+                let wait = {
+                    let mut resting = self.resting();
+                    let r = resting.entry(gateway.to_string()).or_insert((0, 0));
+                    let wait = (FIRST_RETRY_MS << r.0.min(6)).min(LAST_RETRY_MS);
+                    *r = (r.0.saturating_add(1), now_ms() + wait);
+                    wait
+                };
+                tracing::warn!(gateway, wait_secs = wait / 1000, "wake-up gateway: {e:#}");
+                self.put_back(wakes, wait);
+            }
+        }
+    }
+
+    fn put_back(&self, wakes: &[DueWake], wait_ms: i64) {
+        let now = now_ms();
+        let mut rules = self.rules();
+        for w in wakes {
+            rules.answered(w, WakeResult::Later, wait_ms, now);
+        }
+    }
+
+    async fn call(&self, gateway: &str, wakes: &[DueWake]) -> Result<WakeAnswer> {
+        let codes: Vec<String> = wakes.iter().map(|w| w.code.clone()).collect();
+        let req = wake::sign_request(&self.seed, now_ms(), gateway, &codes).context("bad code")?;
+        let mut resp = self
+            .client
+            .post(format!("{gateway}{PATH}"))
+            .header("content-type", "application/json")
+            .body(serde_json::to_vec(&req)?)
+            .send()
+            .await
+            // The address is the operator's own setting; nothing of a client is in the error.
+            .context("cannot reach it")?;
+        if !resp.status().is_success() {
+            bail!("answered HTTP {}", resp.status());
+        }
+        let mut body = Vec::new();
+        while let Some(c) = resp.chunk().await? {
+            if body.len() + c.len() > MAX_ANSWER {
+                bail!("answer too long");
+            }
+            body.extend_from_slice(&c);
+        }
+        let a: WakeAnswer = serde_json::from_slice(&body).context("not a wake answer")?;
+        if a.results.len() != wakes.len() {
+            bail!("{} results for {} codes", a.results.len(), wakes.len());
+        }
+        Ok(a)
+    }
+
+    /// Writes the codes when they changed.
+    pub fn save(&self) {
+        let Some(regs) = self.rules().export() else {
+            return;
+        };
+        if let Err(e) = self.write(&regs) {
+            tracing::warn!("cannot save {}: {e:#}", self.state_file.display());
+            self.rules().mark_dirty();
+        }
+    }
+
+    fn write(&self, regs: &[(String, String, WakeReg)]) -> Result<()> {
+        let tmp = self.state_file.with_extension("json.tmp");
+        // Left by a crash while saving; `write_private` only makes new files.
+        if let Err(e) = std::fs::remove_file(&tmp)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(e.into());
+        }
+        crate::endpoint::write_private(&tmp, &serde_json::to_string(regs)?)?;
+        std::fs::rename(&tmp, &self.state_file)?;
+        Ok(())
+    }
+}

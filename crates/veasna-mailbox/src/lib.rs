@@ -29,6 +29,7 @@ pub mod status;
 pub mod stickers;
 pub mod store;
 pub mod store_delta;
+pub mod wake;
 
 pub use cert::{DeviceCert, mailbox_tag, verify_device_cert};
 pub use intro::{IntroRelease, IntroTicket, MailIntro, intro_hash};

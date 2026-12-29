@@ -338,6 +338,8 @@ Every key is documented in [`config.example.toml`](config.example.toml). The ess
 | `quic.bind` | `[::]:7842` | QUIC UDP listen address |
 | `quic.cert_path` / `key_path` | — | PEM certificate and key for QUIC when `[tls]` is absent (hot-reloaded) |
 | `files.enabled` | `false` | Serve `/relays.json`, `/announcements.json`, `/imcloud/v1/caps` from memory |
+| `endpoint.wake.enabled` | `false` | Ask a gateway to wake a sleeping phone when a contact left it a message |
+| `endpoint.wake.gateways` | — | The only addresses the relay may ask |
 | `access.mode` | `allowlist` | `allowlist`, `denylist` or `open` |
 | `access.list_file` | — | Endpoint list file, hot-reloaded |
 | `access.list_dir` | — | Directory of `*.txt` endpoint list files, merged with per-file fallback |
