@@ -476,7 +476,8 @@ waits, and the gateway sends an **empty** push; the app then opens a session her
 | relay → client | `{"t":"wake_state","mailbox":"…","on":true,"reason":""}` | `on: false` with `reason` `gateway` (not one of the operator's) or `invalid` |
 
 Only for a mailbox that the device registered itself in this session (else `forbidden`). At most 4
-devices of a mailbox. A code that another device here uses is refused, so a stolen one is no use. A code not given again for 30 days is
+devices of a mailbox; a fifth takes the place of the one whose code is the oldest, if that wasn't given
+again for 3 days, else it is `invalid`. A code that another device here uses is refused, so a stolen one is no use. A code not given again for 30 days is
 dropped. The relay keeps a limited number of codes and passes; when it is full, registrations whose code
 no gateway ever confirmed (`sent`) give way, the largest first. An app therefore gives its code in
 every session.

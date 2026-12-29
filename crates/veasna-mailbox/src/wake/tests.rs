@@ -173,6 +173,25 @@ fn a_mailbox_has_few_devices_and_bad_codes_are_refused() {
     assert!(!w.set("cc", DEV, &bad, 0));
 }
 
+/// Four old phones don't keep the new one out; four in use do.
+#[test]
+fn a_new_phone_takes_the_place_of_an_old_one() {
+    let mut w = Wakes::default();
+    for i in 0..MAX_DEVICES {
+        assert!(w.set(TAG, &format!("d{i}"), &ask(i as u8, &[1]), 0));
+    }
+    let t = REPLACE_MS;
+    for i in [0, 1, 3] {
+        assert!(w.set(TAG, &format!("d{i}"), &ask(i as u8, &[1]), t));
+    }
+    assert!(!w.set(TAG, "new", &ask(9, &[1]), t - 1));
+    assert!(w.set(TAG, "new", &ask(9, &[1]), t));
+    message(&mut w, 5, t);
+    let woken: Vec<String> = w.take_due(t).into_iter().map(|d| d.device.1).collect();
+    assert_eq!(woken, ["d0", "d1", "d3", "new"]);
+    assert!(!w.set(TAG, "another", &ask(10, &[1]), t), "all four are in use");
+}
+
 /// Two people with two phones each write 100 messages both ways with every app closed. Each fetch
 /// answers with a delivery report and a read mark, as the apps do. When the last message is
 /// fetched, the wakes stop.

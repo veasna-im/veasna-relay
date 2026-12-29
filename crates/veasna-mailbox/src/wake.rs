@@ -38,6 +38,9 @@ const MINUTE: i64 = 60_000;
 pub const ONLINE_GRACE_MS: i64 = 15_000;
 /// A code that wasn't given again for this long is dropped, like an unused registration.
 pub const KEEP_MS: i64 = 30 * 86_400_000;
+/// A device that didn't give its code for this long makes room for a new one of the same mailbox. An
+/// app in use gives it in every session, so this is an old phone or an app that was installed again.
+const REPLACE_MS: i64 = 3 * RENEW_MS;
 /// The same registration given again is written down at most this often: a phone gives it in every
 /// session.
 const RENEW_MS: i64 = 86_400_000;
@@ -279,12 +282,18 @@ impl Wakes {
             return false;
         }
         for k in out {
-            self.pending.remove(&k);
-            if let Some(d) = self.devices.get_mut(&k) {
-                (d.reg, d.pending, d.waiting) = (None, None, false);
-            }
+            self.forget(&k);
         }
         true
+    }
+
+    /// Ends a device's registration.
+    fn forget(&mut self, key: &DeviceKey) {
+        self.pending.remove(key);
+        if let Some(d) = self.devices.get_mut(key) {
+            self.dirty |= d.reg.take().is_some();
+            (d.pending, d.waiting) = (None, false);
+        }
     }
 
     /// The device gave a code (or withdrew it with an empty one). `false`: not taken.
@@ -310,6 +319,7 @@ impl Wakes {
             due_seq: None,
         };
         let (mut devices, mut total) = (0, reg.cost());
+        let mut oldest: Option<(i64, DeviceKey)> = None;
         for ((t, dev), r) in self
             .devices
             .iter()
@@ -323,17 +333,33 @@ impl Wakes {
             if r.code == reg.code {
                 return false;
             }
-            devices += usize::from(t == tag);
+            if t == tag {
+                devices += 1;
+                if oldest.as_ref().is_none_or(|(at, _)| r.renewed_ms < *at) {
+                    oldest = Some((r.renewed_ms, (t.clone(), dev.clone())));
+                }
+            }
             total += r.cost();
         }
-        if devices >= MAX_DEVICES || ask.passes.len() > MAX_WAKE_PASSES {
+        if ask.passes.len() > MAX_WAKE_PASSES {
             return false;
+        }
+        let replaced = match oldest {
+            _ if devices < MAX_DEVICES => None,
+            Some((at, old)) if now - at >= REPLACE_MS => Some(old),
+            _ => return false,
+        };
+        if let Some(r) = replaced.as_ref().and_then(|k| self.devices.get(k)?.reg.as_ref()) {
+            total -= r.cost();
         }
         let before = self.devices.get(&key).and_then(|d| d.reg.as_ref());
         reg.proven = before.is_some_and(|r| r.proven);
         let over = total.saturating_sub(MAX_ALL_PASSES);
         if over > 0 && !self.make_room(&key, reg.cost(), over, reg.proven) {
             return false;
+        }
+        if let Some(old) = replaced {
+            self.forget(&old);
         }
         let kept = &mut self.devices.entry(key).or_default().reg;
         let same = kept.as_ref().is_some_and(|r| {
