@@ -121,6 +121,19 @@ fn unfetched_mail_wakes_ever_more_rarely() {
     assert_eq!(w.take_due(now).len(), 1);
 }
 
+/// The clock is put right by a day: the next wake still comes after a minute, not a day later.
+#[test]
+fn a_clock_set_back_holds_nothing_up() {
+    let mut w = phone();
+    let (wrong, right) = (3 * RENEW_MS, 2 * RENEW_MS);
+    message(&mut w, 5, wrong);
+    let d = w.take_due(wrong).remove(0);
+    w.answered(&d, WakeResult::Sent, 0, wrong);
+    message(&mut w, 6, wrong + 1);
+    assert!(w.take_due(right).is_empty(), "a minute after the last");
+    assert_eq!(w.take_due(right + MINUTE).len(), 1);
+}
+
 #[test]
 fn later_and_gone() {
     let mut w = phone();

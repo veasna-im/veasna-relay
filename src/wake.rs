@@ -14,7 +14,7 @@ use std::{
         Arc, Mutex, MutexGuard,
         atomic::{AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail};
@@ -54,13 +54,17 @@ pub struct WakeHub {
     seed: [u8; 32],
     client: reqwest::Client,
     /// Gateways that failed: (failures in a row, not before).
-    resting: Mutex<HashMap<String, (u32, i64)>>,
+    resting: Mutex<HashMap<String, (u32, Instant)>>,
     saving: Mutex<()>,
     pub counters: WakeCounters,
 }
 
 fn save_wait_ms(bytes: usize) -> i64 {
     (bytes as i64 * 1000 / SAVE_BYTES_PER_SEC).max(SAVE_EVERY_MS)
+}
+
+fn millis(ms: i64) -> Duration {
+    Duration::from_millis(ms.max(0) as u64)
 }
 
 /// `https://host/` and `https://host` are the same gateway.
@@ -145,7 +149,7 @@ impl WakeHub {
         self.rules.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    fn resting(&self) -> MutexGuard<'_, HashMap<String, (u32, i64)>> {
+    fn resting(&self) -> MutexGuard<'_, HashMap<String, (u32, Instant)>> {
         self.resting.lock().unwrap_or_else(|p| p.into_inner())
     }
 
@@ -177,18 +181,18 @@ impl WakeHub {
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_secs(1));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            let mut save_at = now_ms() + SAVE_EVERY_MS;
+            let mut save_at = Instant::now() + millis(SAVE_EVERY_MS);
             loop {
                 tick.tick().await;
                 me.send_due(now_ms()).await;
-                if now_ms() >= save_at {
+                if Instant::now() >= save_at {
                     me.rules().prune(now_ms());
                     let hub = me.clone();
                     let bytes = tokio::task::spawn_blocking(move || hub.save()).await;
                     if let Err(e) = &bytes {
                         tracing::warn!("saving wake-up codes failed: {e}");
                     }
-                    save_at = now_ms() + save_wait_ms(bytes.unwrap_or(0));
+                    save_at = Instant::now() + millis(save_wait_ms(bytes.unwrap_or(0)));
                 }
             }
         })
@@ -208,11 +212,10 @@ impl WakeHub {
     }
 
     async fn send(&self, gateway: &str, wakes: &[DueWake]) {
-        let now = now_ms();
         let rest = self
             .resting()
             .get(gateway)
-            .map(|(_, until)| until - now)
+            .map(|(_, until)| until.saturating_duration_since(Instant::now()).as_millis() as i64)
             .unwrap_or(0);
         if rest > 0 {
             return self.put_back(wakes, rest);
@@ -236,9 +239,9 @@ impl WakeHub {
                 self.counters.failed.fetch_add(1, Ordering::Relaxed);
                 let wait = {
                     let mut resting = self.resting();
-                    let r = resting.entry(gateway.to_string()).or_insert((0, 0));
+                    let r = resting.entry(gateway.to_string()).or_insert((0, Instant::now()));
                     let wait = (FIRST_RETRY_MS << r.0.min(6)).min(LAST_RETRY_MS);
-                    *r = (r.0.saturating_add(1), now_ms() + wait);
+                    *r = (r.0.saturating_add(1), Instant::now() + millis(wait));
                     wait
                 };
                 tracing::warn!(gateway, wait_secs = wait / 1000, "wake-up gateway: {e:#}");

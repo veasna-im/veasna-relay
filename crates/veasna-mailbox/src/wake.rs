@@ -443,9 +443,16 @@ impl Wakes {
             let Some(d) = self.devices.get_mut(key) else {
                 continue;
             };
-            let (Some(p), Some(reg)) = (d.pending, &d.reg) else {
+            let (Some(p), Some(reg)) = (&mut d.pending, &d.reg) else {
                 continue;
             };
+            // The clock was set back: times that lie ahead would hold wakes up for as long.
+            if now < p.since_ms {
+                p.ready_ms = now + (p.ready_ms - p.since_ms).max(0);
+                p.since_ms = now;
+            }
+            d.last_wake_ms = d.last_wake_ms.min(now);
+            let p = *p;
             let awake = !d.sessions.is_empty() && now - p.since_ms < ONLINE_GRACE_MS;
             if awake || now < p.ready_ms || now - d.last_wake_ms < gap_ms(d.unanswered) {
                 continue;
@@ -495,7 +502,8 @@ impl Wakes {
                     ready_ms,
                 });
                 p.seq = p.seq.max(wake.seq);
-                p.ready_ms = p.ready_ms.max(ready_ms);
+                // Counted from now, also for the check of a clock that was set back.
+                (p.since_ms, p.ready_ms) = (p.since_ms.min(now), p.ready_ms.max(ready_ms));
                 self.dirty |= !std::mem::replace(&mut d.waiting, true);
                 self.pending.insert(wake.device.clone());
             }
