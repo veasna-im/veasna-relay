@@ -812,6 +812,7 @@ impl Default for EndpointSection {
             admin: AdminSection::default(),
             stickers: StickersSection::default(),
             trace: TraceSection::default(),
+            wake: WakeSection::default(),
         }
     }
 }
