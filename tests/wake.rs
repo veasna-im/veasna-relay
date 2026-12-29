@@ -300,6 +300,34 @@ async fn a_wake_that_is_held_back_survives_a_stop() {
         .expect("the held back wake");
 }
 
+/// A message was taken just before a crash: only its file is there. The phone is still woken for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn mail_that_comes_back_after_a_crash_wakes_the_phone() {
+    let dir = tempfile::tempdir().unwrap();
+    let (gw, asked) = gateway().await;
+    let (r, url) = relay(dir.path(), Some(&gw)).await;
+    let (_p, mut phone) = session(&r, &url).await;
+    register(&r, &mut phone).await;
+    assert_eq!(phone.request(&wake_set(&gw)).await.unwrap()["on"], true);
+    drop(phone);
+    r.shutdown().await;
+    let id = hex::encode(&[1; 32]);
+    let mail = dir.path().join("mail").join("01");
+    std::fs::create_dir_all(&mail).unwrap();
+    let env = json!({"v": 1, "id": id, "kind": "message", "mailbox_tag": tag(), "ciphertext": "aa"});
+    std::fs::write(mail.join(format!("{id}.json")), env.to_string()).unwrap();
+
+    let (_r, _) = relay(dir.path(), Some(&gw)).await;
+    let done = async {
+        while asked.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), done)
+        .await
+        .expect("a wake for the mail that came back");
+}
+
 /// The operator took a gateway off the list: its saved codes aren't used, and they leave the file.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_removed_gateway_is_not_called_again() {

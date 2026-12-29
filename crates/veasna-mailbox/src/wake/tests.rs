@@ -451,6 +451,18 @@ fn a_stop_keeps_every_wake_that_is_due() {
 }
 
 #[test]
+fn mail_that_came_back_after_a_crash_wakes_once() {
+    let mut w = phone();
+    let t = 10 * MINUTE;
+    w.mail_came_back("bb", 4, t);
+    w.mail_came_back(TAG, 5, t);
+    w.mail_came_back(TAG, 6, t);
+    assert!(w.take_due(t).is_empty(), "the phone may come back first");
+    let due = w.take_due(t + ONLINE_GRACE_MS);
+    assert_eq!((due.len(), due[0].seq), (1, 6));
+}
+
+#[test]
 fn mailboxes_with_similar_names_stay_apart() {
     let mut w = Wakes::default();
     for (i, tag) in ["a", "aa", "ab"].iter().enumerate() {

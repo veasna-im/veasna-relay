@@ -436,6 +436,24 @@ impl Wakes {
         }
     }
 
+    /// Mail for `tag` is back after a crash. Its file doesn't say under which pass it came, so every
+    /// device of the mailbox that has a code is woken once, after a moment to come back by itself.
+    pub fn mail_came_back(&mut self, tag: &str, seq: u64, now: i64) {
+        let from = (tag.to_string(), String::new());
+        for (key, d) in self.devices.range_mut(from..).take_while(|((t, _), _)| t == tag) {
+            if d.reg.is_none() {
+                continue;
+            }
+            let p = d.pending.get_or_insert(Pending {
+                seq,
+                since_ms: now,
+                ready_ms: now + ONLINE_GRACE_MS,
+            });
+            p.seq = p.seq.max(seq);
+            self.pending.insert(key.clone());
+        }
+    }
+
     /// Takes the wakes to send now. Each must be answered with [`Wakes::answered`].
     pub fn take_due(&mut self, now: i64) -> Vec<DueWake> {
         let mut out = Vec::new();

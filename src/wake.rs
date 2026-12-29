@@ -175,6 +175,14 @@ impl WakeHub {
         self.rules().took_mail(tag, pass_pub, kind, seq, delay, now_ms());
     }
 
+    /// Messages taken back after a crash.
+    pub(crate) fn came_back(&self, mail: &[(String, u64)]) {
+        let mut rules = self.rules();
+        for (tag, seq) in mail {
+            rules.mail_came_back(tag, *seq, now_ms());
+        }
+    }
+
     /// Sends what is due and keeps the file up to date, until aborted.
     pub(crate) fn spawn(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
         let me = self.clone();

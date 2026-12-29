@@ -386,6 +386,10 @@ pub async fn spawn(
         m.set_max_forwarded_lookups_per_min(cfg.presence.max_forwarded_lookups_per_min);
         m.trace = crate::trace::Trace::open(&cfg.trace, &hex(key.public().as_bytes()));
         m.wake = crate::wake::WakeHub::open(&cfg.wake, &cfg.mailbox.state_file, &key);
+        let back = m.lock().take_recovered();
+        if let Some(w) = &m.wake {
+            w.came_back(&back);
+        }
         Some(Arc::new(m))
     } else {
         None
