@@ -796,14 +796,24 @@ impl MailboxService {
         store.intro_issuers = cfg.intro_issuers.iter().filter_map(|k| mhex::key32(k)).collect();
         // Envelopes on disk, only their index in memory (nokor-im/nokor#236).
         match store.open_spool(cfg.mail_dir(), now_ms()) {
-            Ok(did) if did != Default::default() => tracing::info!(
-                moved = did.moved,
-                recovered = did.recovered,
-                deleted = did.deleted,
-                missing = did.missing,
-                dir = %cfg.mail_dir().display(),
-                "mailbox envelopes: the files and the index agree again"
-            ),
+            Ok(did) if did != Default::default() => {
+                tracing::info!(
+                    moved = did.moved,
+                    recovered = did.recovered,
+                    deleted = did.deleted,
+                    missing = did.missing,
+                    dir = %cfg.mail_dir().display(),
+                    "mailbox envelopes: the files and the index agree again"
+                );
+                if did.unreadable > 0 {
+                    tracing::warn!(
+                        files = did.unreadable,
+                        dir = %cfg.mail_dir().display(),
+                        "mailbox: envelope files that can't be read; they are kept, and the next start tries \
+                         again. Check the folder's owner and rights, and the disk"
+                    );
+                }
+            }
             Ok(_) => {}
             Err(e) => tracing::warn!(
                 "mailbox: cannot use {} ({e}); envelopes stay in memory",
@@ -1280,7 +1290,11 @@ impl MailboxService {
     }
 
     fn prune_and_save(&self) {
-        self.lock().prune(now_ms());
+        {
+            let mut store = self.lock();
+            store.prune(now_ms());
+            store.retry_unread();
+        }
         self.warn_when_nearly_full(now_ms());
         self.presence().prune(now_ms());
         self.beats().prune(now_ms());

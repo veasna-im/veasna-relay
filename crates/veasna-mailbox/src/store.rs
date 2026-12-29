@@ -302,6 +302,9 @@ pub struct Mailboxes {
     /// Where envelopes are kept when they are not in memory (see [`Mailboxes::with_spool`]).
     #[serde(skip)]
     spool: Option<Spool>,
+    /// Mail a fetch passed by because its file couldn't be read ([`Mailboxes::retry_unread`]).
+    #[serde(skip)]
+    unread: HashSet<(String, u64)>,
 }
 
 /// Envelopes on disk, one file each (`<dir>/<first 2 hex of id>/<id>.json`), so the store keeps
@@ -323,6 +326,8 @@ pub struct SpoolStart {
     pub deleted: usize,
     /// Entries dropped because their file is gone (mail acknowledged just before a crash).
     pub missing: usize,
+    /// Files that couldn't be read now (rights, the disk). They stay; the next start tries again.
+    pub unreadable: usize,
 }
 
 impl Spool {
@@ -348,10 +353,18 @@ impl Spool {
         std::fs::rename(&tmp, &path)
     }
 
-    fn read(&self, id: &str) -> Option<serde_json::Value> {
-        std::fs::read(self.path(id))
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
+    /// The envelope, or `None` when its file is gone or damaged. An error is something else (rights,
+    /// the disk, too many open files): the mail may be fine, so nobody deletes it.
+    fn read(&self, id: &str) -> std::io::Result<Option<serde_json::Value>> {
+        match std::fs::read(self.path(id)) {
+            Ok(b) => Ok(serde_json::from_slice(&b).ok()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn is_gone(&self, id: &str) -> bool {
+        matches!(std::fs::metadata(self.path(id)), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
     }
 
     fn remove(&self, id: &str) {
@@ -423,6 +436,10 @@ impl Mailboxes {
         dir: impl Into<std::path::PathBuf>,
         now: i64,
     ) -> std::io::Result<SpoolStart> {
+        // First, so also when the folder can't be used.
+        self.next_seq = self.next_seq.max(1).saturating_add(SEQ_SKIP);
+        self.changes.meta = true;
+        self.dirty = true;
         let spool = Spool { dir: dir.into() };
         std::fs::create_dir_all(&spool.dir)?;
         let mut did = SpoolStart::default();
@@ -442,7 +459,8 @@ impl Mailboxes {
             .iter()
             .flat_map(|(k, b)| {
                 b.values()
-                    .filter(|m| !on_disk.contains(&m.id) && m.envelope.is_null())
+                    // Looked for again: a folder that can't be listed now isn't an empty one.
+                    .filter(|m| !on_disk.contains(&m.id) && m.envelope.is_null() && spool.is_gone(&m.id))
                     .map(move |m| (k.clone(), m.seq))
             })
             .collect();
@@ -451,9 +469,6 @@ impl Mailboxes {
         for (k, seq) in missing {
             self.remove_mail(&k, seq, now);
         }
-        self.next_seq = self.next_seq.max(1).saturating_add(SEQ_SKIP);
-        self.changes.meta = true;
-        self.dirty = true;
 
         // In the order they came. After a normal stop there are none.
         let mut unknown: Vec<(i64, String)> = on_disk
@@ -463,11 +478,13 @@ impl Mailboxes {
             .collect();
         unknown.sort_unstable();
         for (at, id) in unknown {
-            if self.recover(&spool, &id, at, now) {
-                did.recovered += 1;
-            } else {
-                spool.remove(&id);
-                did.deleted += 1;
+            match self.recover(&spool, &id, at, now) {
+                Ok(true) => did.recovered += 1,
+                Ok(false) => {
+                    spool.remove(&id);
+                    did.deleted += 1;
+                }
+                Err(_) => did.unreadable += 1,
             }
         }
         Ok(did)
@@ -475,17 +492,18 @@ impl Mailboxes {
 
     /// Puts an envelope that only its file knows back into the index, under a new number, so its owner
     /// fetches it even when they are past the old one. An owner who had it already sees a second copy
-    /// with the same id. `false`: damaged, expired, its mailbox isn't registered or is full.
+    /// with the same id. `false`: damaged, expired, its mailbox isn't registered or is full. An error:
+    /// the file couldn't be read.
     ///
     /// The file doesn't say under which slot the envelope came, so a later one doesn't replace it.
-    fn recover(&mut self, spool: &Spool, id: &str, received_ms: i64, now: i64) -> bool {
-        let Some(envelope) = spool.read(id) else {
-            return false;
+    fn recover(&mut self, spool: &Spool, id: &str, received_ms: i64, now: i64) -> std::io::Result<bool> {
+        let Some(envelope) = spool.read(id)? else {
+            return Ok(false);
         };
         let text = |k: &str| envelope.get(k).and_then(|v| v.as_str()).and_then(hex::key32);
         let number = |k: &str| envelope.get(k).and_then(|v| v.as_i64());
         let Some(tag) = text("mailbox_tag").filter(|t| self.boxes.contains_key(t)) else {
-            return false;
+            return Ok(false);
         };
         let size = serde_json::to_vec(&envelope).map_or(usize::MAX, |v| v.len());
         let expires_ms = self.expires_of(number("expires_at_ms"), received_ms);
@@ -500,7 +518,7 @@ impl Mailboxes {
             || bytes.saturating_add(size) > max_bytes
             || self.total_bytes.saturating_add(size) > self.limits.max_total_bytes
         {
-            return false;
+            return Ok(false);
         }
         self.insert_mail(Mail {
             seq: 0,
@@ -514,7 +532,7 @@ impl Mailboxes {
             slot_key: String::new(),
             hlc_ms: number("hlc_ms").unwrap_or(0),
         });
-        true
+        Ok(true)
     }
 
     /// When mail taken at `at` expires: as its envelope says, at most the longest time mail is kept.
@@ -587,6 +605,7 @@ impl Mailboxes {
             dirty: false,
             changes: Default::default(),
             spool: None,
+            unread: HashSet::new(),
         }
     }
 
@@ -1327,7 +1346,7 @@ impl Mailboxes {
         // holds, the session failed, and the owner fetched the same first batch for ever.
         let budget = self.limits.max_fetch_bytes.max(1);
         let mut bytes = 0usize;
-        let mut lost = Vec::new();
+        let (mut lost, mut unread) = (Vec::new(), Vec::new());
         if let Some(box_mail) = self.mail.get_mut(&tag) {
             for m in box_mail
                 .range_mut(since_seq + 1..)
@@ -1351,9 +1370,13 @@ impl Mailboxes {
                 next = next.max(m.seq);
                 let mut item = m.clone();
                 if item.envelope.is_null() {
-                    match self.spool.as_ref().and_then(|sp| sp.read(&item.id)) {
-                        Some(e) => item.envelope = e,
-                        None => {
+                    match self.spool.as_ref().map_or(Ok(None), |sp| sp.read(&item.id)) {
+                        Ok(Some(e)) => item.envelope = e,
+                        Err(_) => {
+                            unread.push(item.seq);
+                            continue;
+                        }
+                        Ok(None) => {
                             lost.push(item.seq);
                             continue;
                         }
@@ -1362,11 +1385,27 @@ impl Mailboxes {
                 out.push(item);
             }
         }
+        self.unread
+            .extend(unread.into_iter().map(|seq| (tag.clone(), seq)));
         // A file gone from disk: drop its entry rather than hand out an empty envelope.
         for seq in lost {
             self.remove_mail(&tag, seq, now);
         }
         Ok((out, next))
+    }
+
+    /// Mail whose file couldn't be read when its owner fetched it gets a new number, because the owner
+    /// is past the old one: the next fetch tries it again, also after a restart. Call it now and then,
+    /// not at once, or a waiting owner and a broken disk keep each other busy.
+    pub fn retry_unread(&mut self) {
+        for (tag, seq) in std::mem::take(&mut self.unread) {
+            // Not there any more: expired, or fetched and acknowledged by another device.
+            if let Some(m) = self.mail.get_mut(&tag).and_then(|b| b.remove(&seq)) {
+                self.changes.mail.insert((tag, seq));
+                self.total_bytes -= m.size;
+                self.insert_mail(m);
+            }
+        }
     }
 
     /// The stamps held for these envelope ids (a sender asking where its mail is).
@@ -1906,6 +1945,65 @@ mod tests {
         assert_eq!((did.recovered, did.deleted), (1, 6));
         assert_eq!(there(&mut m, &tag, 0).0, [1, 2, 17]);
         assert_eq!(files(&dir), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Puts a folder in the file's place, which no read gets through; gives back what was in it.
+    fn block(dir: &std::path::Path, i: u8) -> (std::path::PathBuf, Vec<u8>) {
+        let path = Spool { dir: dir.into() }.path(&hex::encode(&[i; 32]));
+        let mail = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        (path, mail)
+    }
+
+    fn unblock((path, mail): (std::path::PathBuf, Vec<u8>)) {
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::write(&path, mail).unwrap();
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_at_start_is_kept() {
+        let dir = spool_dir("unreadable");
+        let (mut m, index, tag) = saved(&dir, Limits::default());
+        leave(&mut m, &dir, 3, &tag, T0 + 1_000);
+        drop(m);
+        let known = block(&dir, 1);
+        let unknown = block(&dir, 3);
+        let (m, did) = after_a_kill(&index, &dir, T0 + 2_000);
+        assert_eq!(
+            (did.recovered, did.deleted, did.missing, did.unreadable),
+            (0, 0, 0, 1)
+        );
+        assert_eq!(m.mail_count(), 2, "the index keeps the one it knows");
+        drop(m);
+
+        unblock(known);
+        unblock(unknown);
+        let (mut m, did) = after_a_kill(&index, &dir, T0 + 3_000);
+        assert_eq!((did.recovered, did.unreadable), (1, 0));
+        assert_eq!(there(&mut m, &tag, 0).0, [1, 2, 3]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mail_that_cannot_be_read_for_a_while_comes_later() {
+        let dir = spool_dir("later");
+        let (mut m, _, tag) = saved(&dir, Limits::default());
+        let bytes = m.total_bytes();
+        let first = block(&dir, 1);
+        let (got, seen) = there(&mut m, &tag, 0);
+        assert_eq!(got, [2], "the rest isn't held up");
+        m.retry_unread();
+        assert!(there(&mut m, &tag, seen).0.is_empty());
+
+        unblock(first);
+        m.retry_unread();
+        let (got, next) = there(&mut m, &tag, seen);
+        assert_eq!(got, [1]);
+        assert_eq!((m.mail_count(), m.total_bytes()), (2, bytes));
+        m.retry_unread();
+        assert!(there(&mut m, &tag, next).0.is_empty(), "only once");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
