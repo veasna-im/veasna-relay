@@ -472,11 +472,11 @@ waits, and the gateway sends an **empty** push; the app then opens a session her
 
 | Direction | Frame | Meaning |
 |---|---|---|
-| client → relay | `{"t":"wake_set","mailbox":"…","gateway":"https://…","code":"…","passes":["…"]}` | Wake this device through that gateway. `code`: 32 random bytes (hex) that the gateway made for this device and this relay. `passes`: public halves of the contact passes that may wake (at most 4,096). Replaces what the device set before; an empty `code` withdraws it |
+| client → relay | `{"t":"wake_set","mailbox":"…","gateway":"https://…","code":"…","passes":["…"]}` | Wake this device through that gateway. `code`: 32 random bytes (hex) that the gateway made for this device and this relay. `passes`: public halves of the contact passes that may wake (at most 1,000; a longer list is refused). Replaces what the device set before; an empty `code` withdraws it |
 | relay → client | `{"t":"wake_state","mailbox":"…","on":true,"reason":""}` | `on: false` with `reason` `gateway` (not one of the operator's) or `invalid` |
 
-Only for a mailbox that the device registered itself in this session (else `forbidden`). At most 8
-devices of a mailbox. A code not given again for 30 days is dropped.
+Only for a mailbox that the device registered itself in this session (else `forbidden`). At most 4
+devices of a mailbox. A code that another device here uses is refused, so a stolen one is no use. A code not given again for 30 days is dropped.
 
 **The gateway's address never comes from a client.** The operator lists the gateways, and a client
 can only name one of them; the relay follows no redirect.

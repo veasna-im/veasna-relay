@@ -22,10 +22,13 @@ pub const FEATURE: &str = "push_wake";
 pub const WAKE_DOMAIN: &[u8] = b"veasna-wake-v1\0";
 /// Most codes in one request to a gateway.
 pub const MAX_CODES: usize = 100;
-/// Most passes a device may list.
-pub const MAX_WAKE_PASSES: usize = 4096;
+/// Most passes a device may list. A longer list is refused, not cut: the device must know that not
+/// everybody can wake it.
+pub const MAX_WAKE_PASSES: usize = 1000;
 /// Most devices of one mailbox that may be woken.
-pub const MAX_DEVICES: usize = 8;
+pub const MAX_DEVICES: usize = 4;
+/// Most passes of all devices together (about 10 MB of memory).
+pub const MAX_ALL_PASSES: usize = 100_000;
 /// The envelope kind a person sees. Read marks, reports and other control mail have other kinds.
 pub const MESSAGE_KIND: &str = "message";
 
@@ -214,24 +217,33 @@ impl Wakes {
             self.pending.remove(&key);
             return true;
         }
-        let known = self.devices.get(&key).is_some_and(|d| d.reg.is_some());
-        let others = self
+        let Some(code) = hex::key32(&ask.code) else {
+            return false;
+        };
+        let (mut devices, mut passes) = (0, ask.passes.len());
+        for ((t, dev), r) in self
             .devices
             .iter()
-            .filter(|((t, _), d)| t == tag && d.reg.is_some())
-            .count();
-        if hex::key32(&ask.code).is_none() || (!known && others >= MAX_DEVICES) {
+            .filter_map(|(k, d)| Some((k, d.reg.as_ref()?)))
+        {
+            if (t.as_str(), dev.as_str()) == (tag, device) {
+                continue;
+            }
+            // Codes are random, so somebody else's code is a stolen one: it must not wake its owner
+            // for mail to another mailbox.
+            if r.code == code {
+                return false;
+            }
+            devices += usize::from(t == tag);
+            passes += r.passes.len();
+        }
+        if devices >= MAX_DEVICES || ask.passes.len() > MAX_WAKE_PASSES || passes > MAX_ALL_PASSES {
             return false;
         }
         let reg = WakeReg {
             gateway: ask.gateway.clone(),
-            code: ask.code.trim().to_lowercase(),
-            passes: ask
-                .passes
-                .iter()
-                .take(MAX_WAKE_PASSES)
-                .filter_map(|p| hex::key32(p))
-                .collect(),
+            code,
+            passes: ask.passes.iter().filter_map(|p| hex::key32(p)).collect(),
             renewed_ms: now,
         };
         let kept = &mut self.devices.entry(key).or_default().reg;

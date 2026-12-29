@@ -162,7 +162,7 @@ fn withdrawn_expired_and_restored() {
 fn a_mailbox_has_few_devices_and_bad_codes_are_refused() {
     let mut w = Wakes::default();
     for i in 0..MAX_DEVICES {
-        assert!(w.set(TAG, &format!("d{i}"), &ask(7, &[1]), 0));
+        assert!(w.set(TAG, &format!("d{i}"), &ask(i as u8, &[1]), 0));
     }
     assert!(!w.set(TAG, "one more", &ask(7, &[1]), 0));
     assert!(w.set(TAG, "d0", &ask(8, &[1]), 0), "an existing device renews");
@@ -181,10 +181,8 @@ fn a_conversation_between_sleeping_phones_settles() {
     let people = ["alice", "bob"];
     let phones = ["one", "two"];
     let mut w = Wakes::default();
-    for p in people {
-        for d in phones {
-            assert!(w.set(p, d, &ask(1, &[1]), 0));
-        }
+    for (n, (p, d)) in people.iter().flat_map(|p| phones.map(|d| (p, d))).enumerate() {
+        assert!(w.set(p, d, &ask(n as u8, &[1]), 0));
     }
     let (mut seq, mut wakes, mut now) = (0u64, 0usize, MINUTE);
     let deliver = |w: &mut Wakes, now: i64, seq: &mut u64| {
@@ -266,4 +264,39 @@ fn the_same_code_again_is_not_saved_again() {
     assert!(w.export().is_some(), "renewed once a day, so it isn't dropped");
     assert!(w.set(TAG, DEV, &ask(7, &[1, 2]), RENEW_MS + 1));
     assert!(w.export().is_some(), "another list of contacts");
+}
+
+/// Whoever got hold of a code can't use it for their own mailbox, nor spoil a request to the gateway
+/// with the same code twice.
+#[test]
+fn a_code_belongs_to_one_device() {
+    let mut w = phone();
+    assert!(!w.set("bb", "d2", &ask(7, &[2]), 0));
+    let mut upper = ask(7, &[2]);
+    upper.code = upper.code.to_uppercase();
+    assert!(!w.set("bb", "d2", &upper, 0));
+    assert!(w.set("bb", "d2", &ask(8, &[2]), 0));
+    assert!(w.set(TAG, DEV, &ask(7, &[1, 2]), 0), "its own device may");
+}
+
+#[test]
+fn nobody_can_fill_the_memory() {
+    let mut w = Wakes::default();
+    let mut big = ask(0, &[]);
+    big.passes = vec![pass(1); MAX_WAKE_PASSES + 1];
+    big.code = hex::encode(&[9; 32]);
+    assert!(!w.set(TAG, DEV, &big, 0), "refused, not cut");
+    let mut taken = 0;
+    for i in 0..200u8 {
+        let mut a = ask(i, &[]);
+        a.passes = (0..MAX_WAKE_PASSES)
+            .map(|n| {
+                let mut p = [i; 32];
+                p[..8].copy_from_slice(&(n as u64).to_be_bytes());
+                hex::encode(&p)
+            })
+            .collect();
+        taken += usize::from(w.set(&format!("t{i}"), DEV, &a, 0));
+    }
+    assert_eq!(taken, MAX_ALL_PASSES / MAX_WAKE_PASSES);
 }

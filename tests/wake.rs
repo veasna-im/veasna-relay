@@ -266,6 +266,39 @@ async fn a_code_survives_a_restart() {
     wait_for(&asked, 1).await;
 }
 
+/// Turning wake-ups off again (or going back to a version without them) loses no mail: the mailbox
+/// is kept as it always was, and the codes are in a file of their own.
+#[tokio::test(flavor = "multi_thread")]
+async fn turning_it_off_again_keeps_the_mail() {
+    let dir = tempfile::tempdir().unwrap();
+    let (gw, asked) = gateway().await;
+    let (r, url) = relay(dir.path(), Some(&gw)).await;
+    let (_p, mut phone) = session(&r, &url).await;
+    register(&r, &mut phone).await;
+    assert_eq!(phone.request(&wake_set(&gw)).await.unwrap()["on"], true);
+    drop(phone);
+    let (_a, mut alice) = session(&r, &url).await;
+    assert!(put(&mut alice, 1, "message", pass_for(1)).await);
+    wait_for(&asked, 1).await;
+    drop(alice);
+    r.shutdown().await;
+    let codes = std::fs::read_to_string(dir.path().join("wake.json")).unwrap();
+    assert!(codes.contains(&hex::encode(&CODE)));
+    std::fs::remove_file(dir.path().join("wake.json")).unwrap();
+
+    let (r, url) = relay(dir.path(), None).await;
+    let (_p, mut phone) = session(&r, &url).await;
+    register(&r, &mut phone).await;
+    let fetch = MailboxFrame::Fetch {
+        mailbox: tag(),
+        since_seq: 0,
+        ack: vec![],
+    };
+    let mail = serde_json::to_string(&phone.mailbox(&fetch).await.unwrap()).unwrap();
+    assert!(mail.contains(&hex::encode(&[1; 32])), "{mail}");
+    assert!(!dir.path().join("wake.json").exists());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn off_by_default() {
     let dir = tempfile::tempdir().unwrap();
