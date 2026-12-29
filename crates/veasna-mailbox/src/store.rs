@@ -223,6 +223,8 @@ pub struct Registered {
     pub secured: bool,
     /// Passes kept (invalid entries are skipped).
     pub passes: usize,
+    /// The mailbox wasn't registered here before.
+    pub new: bool,
 }
 
 /// One intro ticket a sender holds.
@@ -248,6 +250,11 @@ pub fn envelope_bytes_for(level: crate::reputation::Level) -> usize {
 
 /// Fetched mail's stamps are kept this long after the mail is gone, so a sender can still ask.
 const STAMP_KEEP_MS: i64 = 7 * DAY;
+
+/// The numbers skipped at every start. The index is saved now and then, so after a crash numbers
+/// above the saved one were given out already; far more than fit between two saves are skipped.
+/// Enough for 9 billion starts in a double (2^53) and 9 million million in an `i64`.
+const SEQ_SKIP: u64 = 1_000_000;
 
 /// The store.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -305,7 +312,27 @@ pub struct Spool {
     dir: std::path::PathBuf,
 }
 
+/// What [`Mailboxes::open_spool`] did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SpoolStart {
+    /// Envelopes moved from memory to disk.
+    pub moved: usize,
+    /// Mail taken after the last save, before a crash: back in the index.
+    pub recovered: usize,
+    /// Files deleted: expired or damaged ones, and mail of unknown or full mailboxes.
+    pub deleted: usize,
+    /// Entries dropped because their file is gone (mail acknowledged just before a crash).
+    pub missing: usize,
+}
+
 impl Spool {
+    /// When the file was written, by its own time (0 when it has none).
+    fn written_ms(&self, id: &str) -> i64 {
+        let time = std::fs::metadata(self.path(id)).and_then(|m| m.modified()).ok();
+        time.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_millis() as i64)
+    }
+
     fn path(&self, id: &str) -> std::path::PathBuf {
         let shard = id.get(..2).unwrap_or("00");
         self.dir.join(shard).join(format!("{id}.json"))
@@ -372,29 +399,44 @@ impl Mailboxes {
         Some(m)
     }
 
-    /// Keeps envelopes on disk in `dir` from now on: envelopes held in memory (a snapshot from
-    /// before the spool) move there, and files the index doesn't know are deleted. An envelope
-    /// whose file is missing is dropped from the index. Returns how many envelopes moved.
+    /// [`Mailboxes::open_spool`] at the present time. Returns how many envelopes moved.
     pub fn with_spool(&mut self, dir: impl Into<std::path::PathBuf>) -> std::io::Result<usize> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as i64);
+        Ok(self.open_spool(dir, now)?.moved)
+    }
+
+    /// Keeps envelopes on disk in `dir` from now on. Envelopes held in memory (a snapshot from
+    /// before the spool) move there, and an envelope whose file is missing is dropped from the index.
+    ///
+    /// **After a crash** the index is as old as its last save, while every envelope was written to its
+    /// file when it was taken, and removed mail lost its file at once. So a file the index doesn't know
+    /// is mail nobody collected, and it is taken back ([`Self::recover`]). Its time is not used to tell
+    /// whether it is new: clocks can be wrong, and keeping too much only repeats an envelope id. The
+    /// numbers go on far above any given out before.
+    ///
+    /// Save the store before serving anybody ([`Self::take_delta`]), or a second crash would give the
+    /// same numbers again.
+    pub fn open_spool(
+        &mut self,
+        dir: impl Into<std::path::PathBuf>,
+        now: i64,
+    ) -> std::io::Result<SpoolStart> {
         let spool = Spool { dir: dir.into() };
         std::fs::create_dir_all(&spool.dir)?;
-        let mut moved = 0;
+        let mut did = SpoolStart::default();
         for (tag, box_mail) in &mut self.mail {
             for m in box_mail.values_mut() {
                 if !m.envelope.is_null() {
                     spool.write(&m.id, &m.envelope)?;
                     m.envelope = serde_json::Value::Null;
                     self.changes.mail.insert((tag.clone(), m.seq));
-                    moved += 1;
+                    did.moved += 1;
                 }
             }
         }
         let on_disk: HashSet<String> = spool.ids().into_iter().collect();
-        for id in &on_disk {
-            if !self.ids.contains_key(id) {
-                spool.remove(id);
-            }
-        }
         let missing: Vec<(String, u64)> = self
             .mail
             .iter()
@@ -404,14 +446,93 @@ impl Mailboxes {
                     .map(move |m| (k.clone(), m.seq))
             })
             .collect();
-        self.spool = Some(spool);
+        self.spool = Some(spool.clone());
+        did.missing = missing.len();
         for (k, seq) in missing {
-            self.remove_mail(&k, seq, 0);
+            self.remove_mail(&k, seq, now);
         }
-        if moved > 0 {
-            self.dirty = true;
+        self.next_seq = self.next_seq.max(1).saturating_add(SEQ_SKIP);
+        self.changes.meta = true;
+        self.dirty = true;
+
+        // In the order they came. After a normal stop there are none.
+        let mut unknown: Vec<(i64, String)> = on_disk
+            .into_iter()
+            .filter(|id| !self.ids.contains_key(id))
+            .map(|id| (spool.written_ms(&id), id))
+            .collect();
+        unknown.sort_unstable();
+        for (at, id) in unknown {
+            if self.recover(&spool, &id, at, now) {
+                did.recovered += 1;
+            } else {
+                spool.remove(&id);
+                did.deleted += 1;
+            }
         }
-        Ok(moved)
+        Ok(did)
+    }
+
+    /// Puts an envelope that only its file knows back into the index, under a new number, so its owner
+    /// fetches it even when they are past the old one. An owner who had it already sees a second copy
+    /// with the same id. `false`: damaged, expired, its mailbox isn't registered or is full.
+    ///
+    /// The file doesn't say under which slot the envelope came, so a later one doesn't replace it.
+    fn recover(&mut self, spool: &Spool, id: &str, received_ms: i64, now: i64) -> bool {
+        let Some(envelope) = spool.read(id) else {
+            return false;
+        };
+        let text = |k: &str| envelope.get(k).and_then(|v| v.as_str()).and_then(hex::key32);
+        let number = |k: &str| envelope.get(k).and_then(|v| v.as_i64());
+        let Some(tag) = text("mailbox_tag").filter(|t| self.boxes.contains_key(t)) else {
+            return false;
+        };
+        let size = serde_json::to_vec(&envelope).map_or(usize::MAX, |v| v.len());
+        let expires_ms = self.expires_of(number("expires_at_ms"), received_ms);
+        let (count, bytes) = self
+            .mail
+            .get(&tag)
+            .map_or((0, 0), |m| (m.len(), m.values().map(|x| x.size).sum::<usize>()));
+        let (max_mail, max_bytes) = self.quota_of(&tag);
+        if text("id").as_deref() != Some(id)
+            || expires_ms < now
+            || count >= max_mail
+            || bytes.saturating_add(size) > max_bytes
+            || self.total_bytes.saturating_add(size) > self.limits.max_total_bytes
+        {
+            return false;
+        }
+        self.insert_mail(Mail {
+            seq: 0,
+            id: id.to_string(),
+            mailbox: tag,
+            received_ms,
+            expires_ms,
+            size,
+            envelope: serde_json::Value::Null,
+            stamps: Vec::new(),
+            slot_key: String::new(),
+            hlc_ms: number("hlc_ms").unwrap_or(0),
+        });
+        true
+    }
+
+    /// When mail taken at `at` expires: as its envelope says, at most the longest time mail is kept.
+    fn expires_of(&self, wish_ms: Option<i64>, at: i64) -> i64 {
+        let ttl_end = at + self.limits.mail_ttl_ms;
+        wish_ms.filter(|e| *e > at).map_or(ttl_end, |e| e.min(ttl_end))
+    }
+
+    /// Adds mail to the index under the next number.
+    fn insert_mail(&mut self, mut m: Mail) {
+        m.seq = self.next_seq.max(1);
+        self.next_seq = m.seq + 1;
+        self.changes.meta = true;
+        self.changes.mail.insert((m.mailbox.clone(), m.seq));
+        self.ids.insert(m.id.clone(), m.mailbox.clone());
+        self.total_bytes += m.size;
+        self.mail.entry(m.mailbox.clone()).or_default().insert(m.seq, m);
+        self.dirty = true;
     }
 
     pub fn snapshot(&mut self) -> Vec<u8> {
@@ -862,6 +983,7 @@ impl Mailboxes {
             return Err(Refusal::Full);
         }
         let max_passes = self.limits.max_passes;
+        let new = !self.boxes.contains_key(&tag);
         let b = self.boxes.entry(tag.clone()).or_insert_with(|| Mailbox {
             root_hex: hex::encode(&cert.root_pub),
             registered_ms: now,
@@ -904,6 +1026,7 @@ impl Mailboxes {
             secured: b.secured,
             passes: b.passes.len(),
             mailbox_hex: tag.clone(),
+            new,
         };
         self.changes.boxes.insert(tag.clone());
         if let Some(dev) = pinned_new_pq {
@@ -1128,11 +1251,7 @@ impl Mailboxes {
         if !self.consume(format!("box:{tag}"), HOUR, self.limits.mailbox_per_hour, now) {
             return PutOutcome::Refused(Refusal::RateLimited);
         }
-        let ttl_end = now + self.limits.mail_ttl_ms;
-        let expires_ms = match envelope.get("expires_at_ms").and_then(|v| v.as_i64()) {
-            Some(e) if e > now => e.min(ttl_end),
-            _ => ttl_end,
-        };
+        let expires_ms = self.expires_of(envelope.get("expires_at_ms").and_then(|v| v.as_i64()), now);
         // On disk first: a mail that can't be written is refused before anything changes.
         let envelope = match &self.spool {
             Some(sp) => {
@@ -1154,28 +1273,18 @@ impl Mailboxes {
             self.remove_mail(&tag, old_seq, now);
         }
         let stamp = signer.and_then(|sg| TransitStamp::sign(sg, &id, StampEvent::Held, now));
-        let seq = self.next_seq.max(1);
-        self.next_seq = seq + 1;
-        self.changes.meta = true;
-        self.ids.insert(id.clone(), tag.clone());
-        self.total_bytes += size;
-        self.changes.mail.insert((tag.clone(), seq));
-        self.mail.entry(tag.clone()).or_default().insert(
-            seq,
-            Mail {
-                seq,
-                id,
-                mailbox: tag,
-                received_ms: now,
-                expires_ms,
-                size,
-                envelope,
-                stamps: stamp.iter().cloned().collect(),
-                slot_key,
-                hlc_ms,
-            },
-        );
-        self.dirty = true;
+        self.insert_mail(Mail {
+            seq: 0,
+            id,
+            mailbox: tag,
+            received_ms: now,
+            expires_ms,
+            size,
+            envelope,
+            stamps: stamp.iter().cloned().collect(),
+            slot_key,
+            hlc_ms,
+        });
         PutOutcome::Accepted { stamp }
     }
 
@@ -1621,8 +1730,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A snapshot from before the spool (envelopes inline) moves to disk on start; files the
-    /// index doesn't know (a crash after a put, before the snapshot) are deleted.
+    /// A snapshot from before the spool (envelopes inline) moves to disk on start; a file
+    /// that is no envelope is deleted.
     #[test]
     fn an_old_snapshot_moves_its_envelopes_to_disk() {
         let mut old = Mailboxes::new(Limits::default());
@@ -1651,6 +1760,203 @@ mod tests {
         assert_eq!(got[0].envelope, env(1, &bob_tag));
         assert_eq!(m.clear_mailbox(&bob_tag).0, 4);
         assert_eq!(files(&dir), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// One mailbox on disk, saved at `T0`, then used further without another save.
+    const T0: i64 = 1_700_000_000_000;
+
+    fn saved(dir: &std::path::Path, limits: Limits) -> (Mailboxes, Vec<u8>, String) {
+        let mut m = Mailboxes::new(limits);
+        m.open_spool(dir, T0).unwrap();
+        let (bob, tag) = person(120);
+        m.register(&bob, None, false, T0).unwrap();
+        for i in 1..=2 {
+            leave(&mut m, dir, i, &tag, T0);
+        }
+        let index = m.snapshot();
+        (m, index, tag)
+    }
+
+    fn at(dir: &std::path::Path, id: &str, ms: i64) {
+        let f = std::fs::File::options()
+            .write(true)
+            .open(Spool { dir: dir.into() }.path(id))
+            .unwrap();
+        f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_millis(ms as u64))
+            .unwrap();
+    }
+
+    fn leave(m: &mut Mailboxes, dir: &std::path::Path, i: u8, tag: &str, now: i64) {
+        let put = m.put(env(i, tag), None, "s", None, now);
+        assert!(matches!(put, PutOutcome::Accepted { .. }), "{put:?}");
+        at(dir, &hex::encode(&[i; 32]), now);
+    }
+
+    /// The program was killed: only the last save and the files are left.
+    fn after_a_kill(index: &[u8], dir: &std::path::Path, now: i64) -> (Mailboxes, SpoolStart) {
+        let mut m = Mailboxes::restore(index, Limits::default()).unwrap();
+        let did = m.open_spool(dir, now).unwrap();
+        (m, did)
+    }
+
+    fn there(m: &mut Mailboxes, tag: &str, since: u64) -> (Vec<u8>, u64) {
+        let (got, next) = m.fetch(tag, since, 100, &[], None, T0 + 10_000).unwrap();
+        let first = |g: &Mail| hex::decode_array::<32>(&g.id).unwrap()[0];
+        (got.iter().map(first).collect(), next)
+    }
+
+    #[test]
+    fn mail_taken_just_before_a_crash_is_kept() {
+        let dir = spool_dir("crash");
+        let (mut m, index, tag) = saved(&dir, Limits::default());
+        for i in 3..=5 {
+            leave(&mut m, &dir, i, &tag, T0 + 1_000 * i64::from(i));
+        }
+        let (_, seen) = there(&mut m, &tag, 0);
+        drop(m);
+
+        let (mut m, did) = after_a_kill(&index, &dir, T0 + 9_000);
+        assert_eq!((did.recovered, did.deleted, did.missing), (3, 0, 0));
+        assert_eq!(
+            there(&mut m, &tag, 0).0,
+            [1, 2, 3, 4, 5],
+            "in the order they came"
+        );
+        assert_eq!(
+            m.total_bytes(),
+            m.mail[&tag].values().map(|x| x.size).sum::<usize>()
+        );
+        // Somebody who had read everything gets the same three again, and nothing new is skipped.
+        assert_eq!(there(&mut m, &tag, seen).0, [3, 4, 5]);
+        leave(&mut m, &dir, 6, &tag, T0 + 9_500);
+        assert_eq!(there(&mut m, &tag, seen).0, [3, 4, 5, 6]);
+        // The same mail left again is still a duplicate, and it keeps its time to expire.
+        let again = m.put(env(3, &tag), None, "s", None, T0 + 9_600);
+        assert_eq!(again, PutOutcome::Refused(Refusal::Duplicate));
+        let ttl = m.limits.mail_ttl_ms;
+        let third = m.mail[&tag].values().find(|x| x.id.starts_with("0303")).unwrap();
+        assert_eq!(
+            (third.received_ms, third.expires_ms),
+            (T0 + 3_000, T0 + 3_000 + ttl)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Acknowledged after the last save: the file went at once, so nothing brings the mail back.
+    #[test]
+    fn mail_collected_before_a_crash_stays_gone() {
+        let dir = spool_dir("collected");
+        let (mut m, index, tag) = saved(&dir, Limits::default());
+        leave(&mut m, &dir, 3, &tag, T0 + 1_000);
+        let acks = [1u8, 3].map(|i| hex::encode(&[i; 32]));
+        m.fetch(&tag, 0, 100, &acks, None, T0 + 2_000).unwrap();
+        drop(m);
+        let (mut m, did) = after_a_kill(&index, &dir, T0 + 9_000);
+        assert_eq!((did.recovered, did.missing), (0, 1));
+        assert_eq!(there(&mut m, &tag, 0).0, [2]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn two_crashes_in_a_row_repeat_no_number() {
+        let dir = spool_dir("twice");
+        let (mut m, index, tag) = saved(&dir, Limits::default());
+        leave(&mut m, &dir, 3, &tag, T0 + 1_000);
+        let (_, mut seen) = there(&mut m, &tag, 0);
+        drop(m);
+        let mut index = index;
+        for i in 4..=6 {
+            let (mut m, _) = after_a_kill(&index, &dir, T0 + 2_000);
+            index = m.snapshot(); // what a holder saves before it serves
+            leave(&mut m, &dir, i, &tag, T0 + 3_000);
+            let (got, next) = there(&mut m, &tag, seen);
+            assert!(got.contains(&i), "{i} is seen by somebody at {seen}: {got:?}");
+            assert!(next > seen);
+            seen = next;
+        }
+        let (mut m, _) = after_a_kill(&index, &dir, T0 + 4_000);
+        assert_eq!(there(&mut m, &tag, 0).0.len(), 6);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn what_is_no_good_is_not_taken_back() {
+        let dir = spool_dir("bad");
+        let (m, index, tag) = saved(&dir, Limits::default());
+        drop(m);
+        let spool = Spool { dir: dir.clone() };
+        let hexid = |i: u8| hex::encode(&[i; 32]);
+        let write = |i: u8, v: serde_json::Value, ms: i64| {
+            spool.write(&hexid(i), &v).unwrap();
+            at(&dir, &hexid(i), ms);
+        };
+        let (_, stranger) = person(121);
+        let mut old = env(12, &tag);
+        old["expires_at_ms"] = (T0 + 2_000).into();
+        write(10, env(10, &stranger), T0 + 1_000); // not registered here
+        write(11, env(99, &tag), T0 + 1_000); // another envelope's id
+        write(12, old, T0 + 1_000); // expired meanwhile
+        for (i, text) in [(14, "{\"v\":1,\"id"), (15, ""), (16, "[]")] {
+            write(i, env(i, &tag), T0 + 1_000);
+            std::fs::write(spool.path(&hexid(i)), text).unwrap(); // cut short by a power cut
+        }
+        write(17, env(17, &tag), T0 + 1_000);
+        let (mut m, did) = after_a_kill(&index, &dir, T0 + 9_000);
+        assert_eq!((did.recovered, did.deleted), (1, 6));
+        assert_eq!(there(&mut m, &tag, 0).0, [1, 2, 17]);
+        assert_eq!(files(&dir), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The clock was an hour behind when the mail came, or an hour ahead before: it is kept.
+    #[test]
+    fn a_wrong_clock_loses_no_mail() {
+        const HOUR_MS: i64 = 3_600_000;
+        for (came, start) in [
+            (T0 - HOUR_MS, T0 + 9_000),
+            (T0 - HOUR_MS, T0 - HOUR_MS + 9_000),
+            (T0 + HOUR_MS, T0 + 9_000),
+        ] {
+            let dir = spool_dir("clock");
+            let (mut m, index, tag) = saved(&dir, Limits::default());
+            leave(&mut m, &dir, 3, &tag, came);
+            drop(m);
+            let (mut m, did) = after_a_kill(&index, &dir, start);
+            assert_eq!((did.recovered, did.deleted), (1, 0));
+            m.prune(start);
+            assert!(there(&mut m, &tag, 0).0.contains(&3), "{came} {start}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn a_full_mailbox_stays_within_its_limit() {
+        let dir = spool_dir("full");
+        let (mut m, index, tag) = saved(&dir, Limits::default());
+        for i in 3..=6 {
+            leave(&mut m, &dir, i, &tag, T0 + 1_000 * i64::from(i));
+        }
+        drop(m);
+        let limits = Limits {
+            max_mail_per_mailbox: 4,
+            ..Default::default()
+        };
+        let mut m = Mailboxes::restore(&index, limits).unwrap();
+        assert_eq!(m.open_spool(&dir, T0 + 9_000).unwrap().recovered, 2);
+        assert_eq!(there(&mut m, &tag, 0).0, [1, 2, 3, 4]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_normal_stop_changes_nothing_but_the_numbers() {
+        let dir = spool_dir("clean");
+        let (mut m, _, tag) = saved(&dir, Limits::default());
+        let (before, seen) = there(&mut m, &tag, 0);
+        let (mut m, did) = after_a_kill(&m.snapshot(), &dir, T0 + 9_000);
+        assert_eq!(did, SpoolStart::default());
+        assert_eq!(there(&mut m, &tag, 0), (before, seen), "mail keeps its number");
+        assert!(there(&mut m, &tag, seen).0.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

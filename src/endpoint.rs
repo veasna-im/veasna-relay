@@ -548,10 +548,18 @@ pub async fn spawn(
         tokio::spawn(async move {
             let mut t = tokio::time::interval(Duration::from_secs(30));
             loop {
-                t.tick().await;
+                let early = tokio::select! {
+                    _ = t.tick() => false,
+                    () = m.new_mailbox.notified() => true,
+                };
                 let m = m.clone();
-                if let Err(e) = tokio::task::spawn_blocking(move || m.prune_and_save()).await {
+                let work = move || if early { m.save() } else { m.prune_and_save() };
+                if let Err(e) = tokio::task::spawn_blocking(work).await {
                     tracing::warn!("mailbox upkeep task failed: {e}");
+                }
+                if early {
+                    // However many mailboxes are new, they wait for one save together.
+                    tokio::time::sleep(NEW_MAILBOX_SAVE_GAP).await;
                 }
             }
         })
@@ -583,6 +591,9 @@ pub async fn spawn(
     })
 }
 
+/// New mailboxes are saved at once, but at most this often.
+const NEW_MAILBOX_SAVE_GAP: Duration = Duration::from_secs(5);
+
 pub(crate) fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -597,6 +608,9 @@ pub struct MailboxService {
     presence: Mutex<Presence>,
     /// Woken whenever mail is accepted, so waiting owners get it at once.
     new_mail: Notify,
+    /// Woken when a mailbox registers for the first time: it is saved at once, because after a crash
+    /// mail is only kept for mailboxes in the saved index.
+    new_mailbox: Notify,
     signer: SeedSigner,
     relay_id: [u8; 32],
     pub assist: bool,
@@ -781,16 +795,22 @@ impl MailboxService {
             })?;
         store.intro_issuers = cfg.intro_issuers.iter().filter_map(|k| mhex::key32(k)).collect();
         // Envelopes on disk, only their index in memory (nokor-im/nokor#236).
-        match store.with_spool(cfg.mail_dir()) {
-            Ok(moved) if moved > 0 => {
-                tracing::info!(moved, dir = %cfg.mail_dir().display(), "mailbox envelopes moved to disk")
-            }
+        match store.open_spool(cfg.mail_dir(), now_ms()) {
+            Ok(did) if did != Default::default() => tracing::info!(
+                moved = did.moved,
+                recovered = did.recovered,
+                deleted = did.deleted,
+                missing = did.missing,
+                dir = %cfg.mail_dir().display(),
+                "mailbox envelopes: the files and the index agree again"
+            ),
             Ok(_) => {}
             Err(e) => tracing::warn!(
                 "mailbox: cannot use {} ({e}); envelopes stay in memory",
                 cfg.mail_dir().display()
             ),
         }
+        // Saved before anybody is served: numbers given out after this start must never come again.
         let delta = store.take_delta();
         if let Err(e) = db.apply(&delta) {
             tracing::warn!(
@@ -810,6 +830,7 @@ impl MailboxService {
             store: Mutex::new(store),
             presence: Mutex::new(Presence::new()),
             new_mail: Notify::new(),
+            new_mailbox: Notify::new(),
             signer: SeedSigner(key.to_bytes()),
             relay_id: *key.public().as_bytes(),
             assist: cfg.assist,
@@ -1327,6 +1348,9 @@ impl MailboxService {
                 Refusal::Blocked => "this account may not use this relay's mailbox",
                 _ => "this relay holds as many mailboxes as it can",
             })?;
+        if r.new {
+            self.new_mailbox.notify_one();
+        }
         Ok(MailboxFrame::Registered {
             mailbox: r.mailbox_hex,
             root: r.root_pub_hex,
