@@ -298,6 +298,24 @@ pub struct EndpointSection {
     /// default.
     #[serde(default)]
     pub trace: TraceSection,
+    /// `[endpoint.wake]`: wakes sleeping phones through a gateway (PROTOCOL.md § Wake-ups). Off by
+    /// default. Needs the mailbox.
+    #[serde(default)]
+    pub wake: WakeSection,
+}
+
+/// `[endpoint.wake]` — asks a gateway to wake a sleeping phone for a contact's message.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WakeSection {
+    #[serde(default)]
+    pub enabled: bool,
+    /// The only addresses this relay asks, e.g. `["https://im.example.org"]`.
+    #[serde(default)]
+    pub gateways: Vec<String>,
+    /// Where the devices' codes are kept (default: `wake.json` next to the mailbox).
+    #[serde(default)]
+    pub state_file: Option<PathBuf>,
 }
 
 /// `[endpoint.shake]` — ephemeral cross-network shake matching (PROTOCOL §9.9).
@@ -794,6 +812,7 @@ impl Default for EndpointSection {
             admin: AdminSection::default(),
             stickers: StickersSection::default(),
             trace: TraceSection::default(),
+            wake: WakeSection::default(),
         }
     }
 }
@@ -1145,6 +1164,9 @@ impl Config {
                     bail!("endpoint.public_url must be http(s)");
                 }
             }
+            if self.endpoint.wake.enabled {
+                self.endpoint.wake.validate(self.endpoint.mailbox.enabled)?;
+            }
         }
         if self.limits.client_rx_bytes_per_second == 0 && self.limits.client_rx_max_burst_bytes != 0 {
             bail!("limits.client_rx_max_burst_bytes needs limits.client_rx_bytes_per_second");
@@ -1169,6 +1191,30 @@ impl Config {
                 .expect("quic_enabled without tls requires [quic]");
             if q.cert_path.is_none() || q.key_path.is_none() {
                 bail!("quic.enabled = true without [tls] needs quic.cert_path and quic.key_path");
+            }
+        }
+        Ok(())
+    }
+}
+
+impl WakeSection {
+    fn validate(&self, mailbox: bool) -> Result<()> {
+        if !mailbox {
+            bail!("[endpoint.wake] needs [endpoint.mailbox] enabled");
+        }
+        if self.gateways.is_empty() {
+            bail!("[endpoint.wake] needs at least one address in gateways");
+        }
+        for g in &self.gateways {
+            let u =
+                reqwest::Url::parse(g).with_context(|| format!("invalid endpoint.wake.gateways {g:?}"))?;
+            let loopback = matches!(u.host_str(), Some("127.0.0.1" | "::1" | "[::1]" | "localhost"));
+            if !(u.scheme() == "https" || u.scheme() == "http" && loopback)
+                || u.path() != "/"
+                || u.query().is_some()
+                || !u.username().is_empty()
+            {
+                bail!("endpoint.wake.gateways: {g:?} must be https://host, without a path");
             }
         }
         Ok(())

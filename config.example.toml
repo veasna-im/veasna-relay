@@ -116,6 +116,13 @@ http_bind = "[::]:80"
 # max_mib = 2048        # all sticker files together
 # packs_per_root = 5    # packs one person keeps here
 
+# [endpoint.wake]
+# # Wakes sleeping phones for a contact's message (PROTOCOL.md `push_wake`). Off by default. The relay
+# # calls only the gateways listed here, never an address that a client gives.
+# enabled = false
+# gateways = ["https://im.example.org"]
+# state_file = "/var/lib/veasna-relay/wake.json"   # default: next to the mailbox
+
 # [endpoint.trace]
 # # For a test period only: writes down what happened to each envelope (its id, when, and the first
 # # 8 digits of the endpoint that sent or fetched it) in two private files here. Never content,

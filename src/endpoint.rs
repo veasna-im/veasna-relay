@@ -260,6 +260,9 @@ impl EndpointHandle {
         }
         if let Some(m) = &self.mailbox {
             m.save();
+            if let Some(w) = &m.wake {
+                w.save_all();
+            }
         }
         if let Some(r) = &self.reputation {
             r.shutdown();
@@ -304,7 +307,7 @@ pub fn load_or_create_key(path: &Path) -> Result<SecretKey> {
 }
 
 #[cfg(unix)]
-fn write_private(path: &Path, text: &str) -> Result<()> {
+pub(crate) fn write_private(path: &Path, text: &str) -> Result<()> {
     use std::{io::Write, os::unix::fs::OpenOptionsExt};
     let mut f = std::fs::OpenOptions::new()
         .write(true)
@@ -317,7 +320,7 @@ fn write_private(path: &Path, text: &str) -> Result<()> {
 }
 
 #[cfg(not(unix))]
-fn write_private(path: &Path, text: &str) -> Result<()> {
+pub(crate) fn write_private(path: &Path, text: &str) -> Result<()> {
     std::fs::write(path, text).with_context(|| format!("cannot create {}", path.display()))
 }
 
@@ -382,6 +385,11 @@ pub async fn spawn(
         }
         m.set_max_forwarded_lookups_per_min(cfg.presence.max_forwarded_lookups_per_min);
         m.trace = crate::trace::Trace::open(&cfg.trace, &hex(key.public().as_bytes()));
+        m.wake = crate::wake::WakeHub::open(&cfg.wake, &cfg.mailbox.state_file, &key);
+        let back = m.lock().take_recovered();
+        if let Some(w) = &m.wake {
+            w.came_back(&back);
+        }
         Some(Arc::new(m))
     } else {
         None
@@ -428,6 +436,9 @@ pub async fn spawn(
     if let (Some(mesh), Some(client)) = (mesh, &peer_client) {
         mesh.set_client(client.clone());
         rep_tasks.push(mesh.spawn());
+    }
+    if let Some(w) = mailbox.as_ref().and_then(|m| m.wake.as_ref()) {
+        rep_tasks.push(w.spawn());
     }
     let map = RelayMap::empty();
     map.insert(
@@ -626,6 +637,8 @@ pub struct MailboxService {
     pub counters: MailCounters,
     /// `[endpoint.trace]`, when on.
     trace: Option<crate::trace::Trace>,
+    /// `[endpoint.wake]`, when on: wakes sleeping phones through a gateway.
+    wake: Option<Arc<crate::wake::WakeHub>>,
     /// Online status without sessions (`presence_beat`, nokor #155), in memory only.
     beats: Mutex<veasna_mailbox::status::Beats>,
     /// Escalating blocks for senders that flood beats or status questions.
@@ -851,6 +864,7 @@ impl MailboxService {
             mesh,
             counters: MailCounters::default(),
             trace: None,
+            wake: None,
             beats: Mutex::new(Default::default()),
             penalty: Mutex::new(Default::default()),
             status_cache: Mutex::new(std::collections::HashMap::new()),
@@ -888,6 +902,9 @@ impl MailboxService {
     /// A session ended: its devices are no longer online here.
     pub fn session_ended(&self, session: u64) {
         self.presence().withdraw_session(session);
+        if let Some(w) = &self.wake {
+            w.rules().session_ended(session);
+        }
     }
 
     fn beats(&self) -> std::sync::MutexGuard<'_, veasna_mailbox::status::Beats> {
@@ -1396,6 +1413,7 @@ impl MailboxService {
             .collect();
         let mut out = Vec::new();
         let mut any = false;
+        let mut may_wake = Vec::new();
         {
             let mut s = self.lock();
             for e in envelopes.into_iter().take(proto::MAX_PUT) {
@@ -1405,6 +1423,12 @@ impl MailboxService {
                     .unwrap_or("")
                     .trim()
                     .to_lowercase();
+                // Wake-ups: only mail a person sees, under a contact's pass.
+                let text = |k: &str| e.get(k).and_then(|v| v.as_str()).unwrap_or("");
+                let wake_for = (self.wake.is_some()
+                    && passes.contains_key(&id)
+                    && text("kind") == veasna_mailbox::wake::MESSAGE_KIND)
+                    .then(|| text("mailbox_tag").trim().to_lowercase());
                 let item = match s.put_from(
                     e,
                     passes.get(&id),
@@ -1416,6 +1440,10 @@ impl MailboxService {
                 ) {
                     PutOutcome::Accepted { stamp } => {
                         any = true;
+                        if let Some(tag) = wake_for {
+                            let seq = s.last_seq(&tag);
+                            may_wake.push((id.clone(), tag, seq));
+                        }
                         self.counters
                             .put
                             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1445,7 +1473,27 @@ impl MailboxService {
         if any {
             self.new_mail.notify_waiters();
         }
+        // After the store is free again: wakes never hold up mail.
+        for (id, tag, seq) in may_wake {
+            let (Some(w), Some(pass)) = (&self.wake, passes.get(&id)) else {
+                continue;
+            };
+            let pk = pass.pass_pub_hex.trim().to_lowercase();
+            // The store also takes mail with a bad signature, through the request inbox: check it
+            // here, so nobody wakes under someone else's pass.
+            if w.rules().wants(&tag, &pk) && pass.valid_for(&id).is_some() {
+                w.took_mail(&tag, &pk, veasna_mailbox::wake::MESSAGE_KIND, seq);
+            }
+        }
         out
+    }
+
+    /// Wake-ups: the person's own device (not a delegate) has the mail up to `since_seq`.
+    fn note_fetched(&self, own_dev: &OwnDevices, mailbox: &str, since_seq: u64) {
+        let tag = mailbox.trim().to_lowercase();
+        if let (Some(w), Some(dev)) = (&self.wake, own_dev.get(&tag)) {
+            w.rules().fetched(&tag, &hex(dev), since_seq);
+        }
     }
 
     /// `stamp`: add the `fetched` transit stamp (the owner's own session). A delegate's fetch
@@ -1784,6 +1832,38 @@ struct SessionCtx<'a> {
     client_ip: Option<std::net::IpAddr>,
 }
 
+/// The device that registered each mailbox of a session.
+type OwnDevices = std::collections::HashMap<String, [u8; 32]>;
+
+/// `wake_set` frames a session may send. An app sends one at its start and one when its contacts or its
+/// code change; each is compared with all others here.
+const MAX_WAKE_SETS: u32 = 20;
+const WAKE_SETS_PER: Duration = Duration::from_secs(600);
+
+/// Answers `wake_set` (wake-ups, `[endpoint.wake]`). `sent`: how many since when, in this session.
+fn wake_frame(
+    mailbox: Option<&MailboxService>,
+    own_dev: &OwnDevices,
+    sent: &mut (u32, std::time::Instant),
+    v: serde_json::Value,
+) -> serde_json::Value {
+    if sent.1.elapsed() >= WAKE_SETS_PER {
+        *sent = (0, std::time::Instant::now());
+    }
+    sent.0 += 1;
+    if sent.0 > MAX_WAKE_SETS {
+        return err("rate_limited", "too many wake_set frames; try again later");
+    }
+    let Ok(ask) = serde_json::from_value::<veasna_mailbox::wake::WakeSet>(v) else {
+        return err("invalid", "bad wake_set frame");
+    };
+    let dev = own_dev.get(&ask.mailbox.trim().to_lowercase());
+    match (mailbox.and_then(|m| m.wake.as_ref()), dev) {
+        (Some(w), Some(dev)) => w.set(&hex(dev), ask),
+        _ => err("forbidden", "register this mailbox in this session first"),
+    }
+}
+
 /// Answers one rendezvous frame (a `rdv_wait` waits for the other side, up to its `wait_ms`).
 async fn rendezvous_frame(
     r: &Rendezvous,
@@ -1899,7 +1979,8 @@ async fn serve_session(
     let mut traced = false;
     let mut own: HashSet<String> = HashSet::new();
     // The device that registered each of `own` (presence announces it).
-    let mut own_dev: std::collections::HashMap<String, [u8; 32]> = std::collections::HashMap::new();
+    let mut own_dev = OwnDevices::new();
+    let mut wake_sets = (0, std::time::Instant::now());
     let mut announced = false;
     // `delegate`: mailboxes another device let this endpoint watch (fetch, wait, ack only).
     let mut delegated: HashSet<String> = HashSet::new();
@@ -1984,6 +2065,9 @@ async fn serve_session(
                     if ctx.shake.is_some() && version >= proto::MAILBOX_VERSION {
                         f.push("shake".into());
                     }
+                    if mailbox.is_some_and(|m| m.wake.is_some()) && version >= proto::MAILBOX_VERSION {
+                        f.push(veasna_mailbox::wake::FEATURE.into());
+                    }
                     serde_json::to_value(Frame::Welcome {
                         v: version,
                         features: f,
@@ -2046,6 +2130,13 @@ async fn serve_session(
                 }
             }
             Err(_)
+                if mailbox.is_some_and(|m| m.wake.is_some())
+                    && version >= proto::MAILBOX_VERSION
+                    && v.get("t").and_then(|t| t.as_str()) == Some("wake_set") =>
+            {
+                wake_frame(mailbox, &own_dev, &mut wake_sets, v)
+            }
+            Err(_)
                 if ctx.rendezvous.is_some()
                     && version >= RENDEZVOUS_VERSION
                     && v.get("t")
@@ -2100,6 +2191,9 @@ async fn serve_session(
                                     .and_then(|raw| veasna_mailbox::verify_device_cert(&raw, now_ms()))
                                 {
                                     own_dev.insert(mailbox.clone(), c.device_sign_pub);
+                                    if let Some(w) = &mb.wake {
+                                        w.rules().online(mailbox, &hex(&c.device_sign_pub), ctx.id);
+                                    }
                                     if !sticker_roots.contains(&c.root_pub) {
                                         sticker_roots.push(c.root_pub);
                                     }
@@ -2166,6 +2260,7 @@ async fn serve_session(
                     } if own.contains(&m.trim().to_lowercase())
                         || delegated.contains(&m.trim().to_lowercase()) =>
                     {
+                        mb.note_fetched(&own_dev, &m, since_seq);
                         match mb.fetch(
                             &m,
                             since_seq,
@@ -2184,6 +2279,7 @@ async fn serve_session(
                     } if own.contains(&m.trim().to_lowercase())
                         || delegated.contains(&m.trim().to_lowercase()) =>
                     {
+                        mb.note_fetched(&own_dev, &m, since_seq);
                         let stamp = own.contains(&m.trim().to_lowercase());
                         let deadline = tokio::time::Instant::now()
                             + Duration::from_millis(wait_ms.min(proto::MAX_WAIT_MS));

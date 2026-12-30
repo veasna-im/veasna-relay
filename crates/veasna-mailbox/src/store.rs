@@ -305,6 +305,9 @@ pub struct Mailboxes {
     /// Mail a fetch passed by because its file couldn't be read ([`Mailboxes::retry_unread`]).
     #[serde(skip)]
     unread: HashSet<(String, u64)>,
+    /// Messages [`Mailboxes::open_spool`] took back, for [`Mailboxes::take_recovered`].
+    #[serde(skip)]
+    recovered: Vec<(String, u64)>,
 }
 
 /// Envelopes on disk, one file each (`<dir>/<first 2 hex of id>/<id>.json`), so the store keeps
@@ -520,6 +523,9 @@ impl Mailboxes {
         {
             return Ok(false);
         }
+        if envelope.get("kind").and_then(|v| v.as_str()) == Some(crate::wake::MESSAGE_KIND) {
+            self.recovered.push((tag.clone(), self.next_seq));
+        }
         self.insert_mail(Mail {
             seq: 0,
             id: id.to_string(),
@@ -533,6 +539,12 @@ impl Mailboxes {
             hlc_ms: number("hlc_ms").unwrap_or(0),
         });
         Ok(true)
+    }
+
+    /// Mailbox and number of each message taken back at the start (once): their owners may be asleep, and
+    /// nobody told them before the crash.
+    pub fn take_recovered(&mut self) -> Vec<(String, u64)> {
+        std::mem::take(&mut self.recovered)
     }
 
     /// When mail taken at `at` expires: as its envelope says, at most the longest time mail is kept.
@@ -606,6 +618,7 @@ impl Mailboxes {
             changes: Default::default(),
             spool: None,
             unread: HashSet::new(),
+            recovered: Vec::new(),
         }
     }
 
