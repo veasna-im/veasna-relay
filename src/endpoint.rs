@@ -490,7 +490,7 @@ pub async fn spawn(
                 };
                 let ctx = SessionCtx {
                     id,
-                    mailbox: mb.as_deref(),
+                    mailbox: mb.as_ref(),
                     rendezvous: rdv.as_deref(),
                     shake: shk.as_deref(),
                     reputation: rp.as_deref(),
@@ -1586,7 +1586,7 @@ fn err(code: &str, message: &str) -> serde_json::Value {
 struct SessionCtx<'a> {
     /// Unique per session (rendezvous sides are bound to it).
     id: u64,
-    mailbox: Option<&'a MailboxService>,
+    mailbox: Option<&'a Arc<MailboxService>>,
     rendezvous: Option<&'a Rendezvous>,
     shake: Option<&'a crate::shake::ShakeHub>,
     reputation: Option<&'a RepService>,
