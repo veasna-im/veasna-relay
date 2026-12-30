@@ -1246,8 +1246,10 @@ async fn a_normal_stop_saves_the_mail_of_the_last_moment() {
         }
         people.push((w, c, s, boxes));
     }
+    let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let mut writers = Vec::new();
     for (w, c, mut s, boxes) in people {
+        let count = count.clone();
         writers.push(tokio::spawn(async move {
             let _c = c;
             let mut accepted = Vec::new();
@@ -1267,6 +1269,7 @@ async fn a_normal_stop_saves_the_mail_of_the_last_moment() {
                     Ok(Ok(MailboxFrame::PutResult { items })) => {
                         assert!(items[0].ok, "{:?}", items[0]);
                         accepted.push(id);
+                        count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
                     Ok(Ok(r)) => panic!("{r:?}"),
                     _ => break,
@@ -1275,7 +1278,14 @@ async fn a_normal_stop_saves_the_mail_of_the_last_moment() {
             accepted
         }));
     }
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // The stop comes while everybody writes, not after a fixed time: a busy machine is slower.
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while count.load(std::sync::atomic::Ordering::Relaxed) < 200 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("200 messages accepted");
     relay.shutdown().await;
     let mut accepted = Vec::new();
     for w in writers {
@@ -1285,7 +1295,6 @@ async fn a_normal_stop_saves_the_mail_of_the_last_moment() {
     let mailbox = config(dir.path()).endpoint.mailbox;
     let (_db, saved) =
         veasna_relay::mailbox_db::MailboxDb::open(&mailbox.state_file, mailbox.limits()).unwrap();
-    assert!(accepted.len() > 50, "too little mail: {}", accepted.len());
     // The one in flight when a connection closed may be saved without its answer.
     let held = saved.mail_count();
     assert!(held >= accepted.len(), "{held} of {} saved", accepted.len());
