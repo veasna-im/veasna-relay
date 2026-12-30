@@ -264,13 +264,26 @@ impl EndpointHandle {
                 w.save_all();
             }
         }
+        // The sessions go on until their connections are closed, so what they took meanwhile is saved
+        // after that: an older version deletes mail that the saved index doesn't know.
+        if tokio::time::timeout(CLOSE_WAIT, self.endpoint.close())
+            .await
+            .is_err()
+        {
+            tracing::warn!("some connections did not close in time");
+        }
+        if let Some(m) = &self.mailbox {
+            m.save();
+            if let Some(w) = &m.wake {
+                w.save_all();
+            }
+        }
         if let Some(r) = &self.reputation {
             r.shutdown();
         }
         if let Some(s) = &self.stickers {
             s.save();
         }
-        self.endpoint.close().await;
     }
 }
 
@@ -529,7 +542,7 @@ pub async fn spawn(
                 let ctx = SessionCtx {
                     id,
                     tier,
-                    mailbox: mb.as_deref(),
+                    mailbox: mb.as_ref(),
                     rendezvous: rdv.as_deref(),
                     shake: shk.as_deref(),
                     reputation: rp.as_deref(),
@@ -605,6 +618,13 @@ pub async fn spawn(
 /// New mailboxes are saved at once, but at most this often.
 const NEW_MAILBOX_SAVE_GAP: Duration = Duration::from_secs(5);
 
+/// The first mail for a mailbox that isn't saved yet waits this long for others like it, then one save
+/// serves them all: at most ten such saves a second, however many people register and get mail.
+const FIRST_MAIL_SAVE_WAIT: Duration = Duration::from_millis(100);
+
+/// How long a stop waits for the connections to close.
+const CLOSE_WAIT: Duration = Duration::from_secs(5);
+
 pub(crate) fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -627,6 +647,13 @@ pub struct MailboxService {
     pub assist: bool,
     db: crate::mailbox_db::MailboxDb,
     save_lock: Mutex<()>,
+    /// New mailboxes that aren't in the saved index yet, each with the number of its registration.
+    /// Changed only while `store` is locked, or after a save.
+    unsaved: Mutex<std::collections::HashMap<String, u64>>,
+    /// Held by the one session that saves before a first mail; the others wait and share it.
+    first_mail: tokio::sync::Mutex<()>,
+    /// New mailboxes since the start.
+    registrations: std::sync::atomic::AtomicU64,
     /// This relay's public URL (answers name it as `relay` for devices online here).
     public_url: String,
     /// The presence mesh (`[endpoint.presence] peers`), when another relay is listed.
@@ -859,6 +886,9 @@ impl MailboxService {
             assist: cfg.assist,
             db,
             save_lock: Mutex::new(()),
+            unsaved: Mutex::new(Default::default()),
+            first_mail: tokio::sync::Mutex::new(()),
+            registrations: Default::default(),
             public_url: public_url.to_string(),
             mesh_peers: mesh.as_ref().map(|m| m.peer_ids()).unwrap_or_default(),
             mesh,
@@ -1327,16 +1357,51 @@ impl MailboxService {
     /// I/O (veasna-relay#60).
     pub fn save(&self) {
         let _guard = self.save_lock.lock().unwrap_or_else(|p| p.into_inner());
-        let delta = {
+        let (delta, new) = {
             let mut s = self.lock();
             if !s.is_dirty() {
                 return;
             }
-            s.take_delta()
+            (s.take_delta(), self.unsaved().clone())
         };
         if let Err(e) = self.db.apply(&delta) {
             tracing::warn!("cannot save {}: {e}", self.db.path().display());
             self.lock().mark_all_dirty();
+            return;
+        }
+        // One that was dropped and registered again meanwhile has another number and stays.
+        self.unsaved().retain(|tag, n| new.get(tag) != Some(n));
+    }
+
+    fn unsaved(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, u64>> {
+        self.unsaved.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn any_unsaved(&self, tags: &[String]) -> bool {
+        let new = self.unsaved();
+        !new.is_empty() && tags.iter().any(|t| new.contains_key(t))
+    }
+
+    /// Mail is kept over a crash only for mailboxes in the saved index, so a new mailbox is saved
+    /// before its first mail is accepted. Mail for all other mailboxes doesn't wait.
+    async fn save_new_mailboxes(self: &Arc<Self>, envelopes: &[serde_json::Value]) {
+        let tags: Vec<String> = envelopes
+            .iter()
+            .take(proto::MAX_PUT)
+            .filter_map(|e| e.get("mailbox_tag")?.as_str().and_then(mhex::key32))
+            .collect();
+        if !self.any_unsaved(&tags) {
+            return;
+        }
+        let _one = self.first_mail.lock().await;
+        // Saved by another session while this one waited?
+        if !self.any_unsaved(&tags) {
+            return;
+        }
+        tokio::time::sleep(FIRST_MAIL_SAVE_WAIT).await;
+        let me = self.clone();
+        if let Err(e) = tokio::task::spawn_blocking(move || me.save()).await {
+            tracing::warn!("mailbox save failed: {e}");
         }
     }
 
@@ -1371,14 +1436,21 @@ impl MailboxService {
             }
             Some(pq_key.trim())
         };
-        let r = self
-            .lock()
+        let mut store = self.lock();
+        let r = store
             .register_pq(&c, pq, passes, visitor || self.assist, now)
             .map_err(|e| match e {
                 Refusal::PostQuantum => "this device registered with a post-quantum key before; sign with it",
                 Refusal::Blocked => "this account may not use this relay's mailbox",
                 _ => "this relay holds as many mailboxes as it can",
             })?;
+        if r.new {
+            let n = self
+                .registrations
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.unsaved().insert(r.mailbox_hex.clone(), n);
+        }
+        drop(store);
         if r.new {
             self.new_mailbox.notify_one();
         }
@@ -1429,15 +1501,25 @@ impl MailboxService {
                     && passes.contains_key(&id)
                     && text("kind") == veasna_mailbox::wake::MESSAGE_KIND)
                     .then(|| text("mailbox_tag").trim().to_lowercase());
-                let item = match s.put_from(
-                    e,
-                    passes.get(&id),
-                    intros.get(&id),
-                    sender,
-                    sender_level,
-                    Some(&self.signer),
-                    now,
-                ) {
+                // Still not saved: the disk doesn't take it, as when an envelope can't be written.
+                let tag = e
+                    .get("mailbox_tag")
+                    .and_then(|v| v.as_str())
+                    .and_then(mhex::key32);
+                let outcome = if tag.is_some_and(|t| self.any_unsaved(&[t])) {
+                    PutOutcome::Refused(Refusal::Full)
+                } else {
+                    s.put_from(
+                        e,
+                        passes.get(&id),
+                        intros.get(&id),
+                        sender,
+                        sender_level,
+                        Some(&self.signer),
+                        now,
+                    )
+                };
+                let item = match outcome {
                     PutOutcome::Accepted { stamp } => {
                         any = true;
                         if let Some(tag) = wake_for {
@@ -1817,7 +1899,7 @@ struct SessionCtx<'a> {
     /// Unique per session (rendezvous sides are bound to it).
     id: u64,
     tier: crate::subsystem_stats::SessionTier,
-    mailbox: Option<&'a MailboxService>,
+    mailbox: Option<&'a Arc<MailboxService>>,
     rendezvous: Option<&'a Rendezvous>,
     shake: Option<&'a crate::shake::ShakeHub>,
     reputation: Option<&'a RepService>,
@@ -2134,7 +2216,7 @@ async fn serve_session(
                     && version >= proto::MAILBOX_VERSION
                     && v.get("t").and_then(|t| t.as_str()) == Some("wake_set") =>
             {
-                wake_frame(mailbox, &own_dev, &mut wake_sets, v)
+                wake_frame(mailbox.map(|m| &**m), &own_dev, &mut wake_sets, v)
             }
             Err(_)
                 if ctx.rendezvous.is_some()
@@ -2227,6 +2309,7 @@ async fn serve_session(
                         passes,
                         intros,
                     } => {
+                        mb.save_new_mailboxes(&envelopes).await;
                         let est_bytes: usize = envelopes.len().saturating_mul(1024);
                         if let Some(_permit) = ctx.guard.try_reserve_inflight(est_bytes) {
                             serde_json::to_value(MailboxFrame::PutResult {
