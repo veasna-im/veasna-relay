@@ -2216,7 +2216,7 @@ async fn serve_session(
                     && version >= proto::MAILBOX_VERSION
                     && v.get("t").and_then(|t| t.as_str()) == Some("wake_set") =>
             {
-                wake_frame(mailbox, &own_dev, &mut wake_sets, v)
+                wake_frame(mailbox.map(|m| &**m), &own_dev, &mut wake_sets, v)
             }
             Err(_)
                 if ctx.rendezvous.is_some()
