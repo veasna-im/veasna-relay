@@ -293,6 +293,20 @@ async fn secured_mailbox_round_trip() {
 
 /// Registers a person (root seed `root`, device signing seed `root + 1`) in a session.
 async fn register(s: &mut KeepAlive, relay_id: &[u8; 32], root: u8) -> (String, [u8; 32]) {
+    register_with(s, relay_id, root, Some(vec![])).await
+}
+
+/// The same without contact passes: anybody may write to this mailbox.
+async fn register_open(s: &mut KeepAlive, relay_id: &[u8; 32], root: u8) -> String {
+    register_with(s, relay_id, root, None).await.0
+}
+
+async fn register_with(
+    s: &mut KeepAlive,
+    relay_id: &[u8; 32],
+    root: u8,
+    passes: Option<Vec<String>>,
+) -> (String, [u8; 32]) {
     let root_pub = veasna_mailbox::ed::public(&[root; 32]);
     let cert = sign_device_cert(
         &[root; 32],
@@ -307,7 +321,7 @@ async fn register(s: &mut KeepAlive, relay_id: &[u8; 32], root: u8) -> (String, 
         .mailbox(&MailboxFrame::Register {
             cert: hex::encode(&cert),
             sig: sign_register(&[root + 1; 32], relay_id, &challenge),
-            passes: Some(vec![]),
+            passes,
             visitor: false,
             pq_key: String::new(),
             pq_sig: String::new(),
@@ -1088,4 +1102,191 @@ async fn locked_database_stops_the_start_and_keeps_the_mail() {
     assert!(veasna_relay::start(&cfg).await.is_err());
     assert!(envelope.exists());
     drop(other);
+}
+
+/// Copies a running relay's data: what a hard kill (or a power cut) at this moment leaves on disk. The
+/// copies keep the files' times, which tell the relay in what order the mail came.
+#[cfg(unix)]
+fn killed_now(from: &std::path::Path) -> tempfile::TempDir {
+    fn copy(from: &std::path::Path, to: &std::path::Path) {
+        for e in std::fs::read_dir(from).unwrap().flatten() {
+            let to = to.join(e.file_name());
+            if e.path().is_dir() {
+                std::fs::create_dir_all(&to).unwrap();
+                copy(&e.path(), &to);
+            } else {
+                std::fs::copy(e.path(), &to).unwrap();
+                let written = e.metadata().unwrap().modified().unwrap();
+                let copy = std::fs::File::options().write(true).open(&to).unwrap();
+                copy.set_modified(written).unwrap();
+            }
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    copy(from, dir.path());
+    dir
+}
+
+#[cfg(unix)]
+async fn start(dir: &std::path::Path) -> (veasna_relay::RunningRelay, RelayUrl, [u8; 32]) {
+    let relay = veasna_relay::start(&config(dir)).await.unwrap();
+    let url: RelayUrl = format!("http://{}", relay.http_addr().unwrap()).parse().unwrap();
+    let id = *relay.endpoint().unwrap().endpoint.id().as_bytes();
+    (relay, url, id)
+}
+#[cfg(unix)]
+async fn leave(s: &mut KeepAlive, tag: &str, id: u8) {
+    let put = MailboxFrame::Put {
+        envelopes: vec![envelope(id, tag)],
+        passes: vec![],
+        intros: vec![],
+    };
+    let MailboxFrame::PutResult { items } = s.mailbox(&put).await.unwrap() else {
+        panic!()
+    };
+    assert!(items[0].ok, "{:?}", items[0]);
+}
+#[cfg(unix)]
+async fn fetch(s: &mut KeepAlive, tag: &str, since_seq: u64, ack: &[u8]) -> (Vec<u8>, u64) {
+    let fetch = MailboxFrame::Fetch {
+        mailbox: tag.to_string(),
+        since_seq,
+        ack: ack.iter().map(|i| hex::encode(&[*i; 32])).collect(),
+    };
+    let MailboxFrame::Mail { items, next_seq, .. } = s.mailbox(&fetch).await.unwrap() else {
+        panic!()
+    };
+    let json = |i| serde_json::to_value(i).unwrap().to_string();
+    let texts: Vec<String> = items.iter().map(json).collect();
+    let is = |t: &String| (1..=9u8).find(|n| t.contains(&hex::encode(&[*n; 32]))).unwrap();
+    (texts.iter().map(is).collect(), next_seq)
+}
+
+/// Mail is saved when it is accepted, its index a little later. A relay killed in between must hand it
+/// out after the next start, also to an owner who fetched it but didn't acknowledge it yet, and mail
+/// left after that start must not get a number the owner already passed.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_killed_relay_keeps_accepted_mail_and_never_repeats_a_number() {
+    let dir = tempfile::tempdir().unwrap();
+    let (relay, url, id) = start(dir.path()).await;
+    let (_c, mut s) = session(&relay, &url, 2).await;
+    let (tag, _) = register(&mut s, &id, 10).await;
+    // A new mailbox is saved at once, not only with the next regular save.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    for i in 1..=3 {
+        leave(&mut s, &tag, i).await;
+    }
+    // 1 is collected and acknowledged, 2 and 3 only fetched.
+    let (got, seen) = fetch(&mut s, &tag, 0, &[]).await;
+    assert_eq!(got, [1, 2, 3]);
+    fetch(&mut s, &tag, seen, &[1]).await;
+
+    let first = killed_now(dir.path());
+    let (relay, url, id) = start(first.path()).await;
+    let (_c, mut s) = session(&relay, &url, 2).await;
+    register(&mut s, &id, 10).await;
+    let (got, seen) = fetch(&mut s, &tag, seen, &[]).await;
+    assert_eq!(got, [2, 3], "1 was collected before the kill");
+    leave(&mut s, &tag, 4).await;
+    let (got, seen) = fetch(&mut s, &tag, seen, &[2, 3]).await;
+    assert_eq!(got, [4]);
+
+    // Killed again before anything was saved.
+    let second = killed_now(first.path());
+    let (relay, url, id) = start(second.path()).await;
+    let (_c, mut s) = session(&relay, &url, 2).await;
+    register(&mut s, &id, 10).await;
+    leave(&mut s, &tag, 5).await;
+    let (got, _) = fetch(&mut s, &tag, seen, &[]).await;
+    assert_eq!(got, [4, 5]);
+}
+
+/// Three people register one after the other and get mail at once. After a crash mail is only kept for
+/// mailboxes in the saved index, so all must be in it before their first mail is accepted.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_killed_relay_keeps_the_first_mail_of_brand_new_mailboxes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (relay, url, id) = start(dir.path()).await;
+    let (_c, mut s) = session(&relay, &url, 2).await;
+    let mut tags = Vec::new();
+    for person in [10, 20, 30] {
+        let (tag, _) = register(&mut s, &id, person).await;
+        leave(&mut s, &tag, person / 10).await;
+        tags.push(tag);
+    }
+
+    let killed = killed_now(dir.path());
+    let (relay, url, id) = start(killed.path()).await;
+    let (_c, mut s) = session(&relay, &url, 2).await;
+    for (person, tag) in [10, 20, 30].into_iter().zip(&tags) {
+        register(&mut s, &id, person).await;
+        assert_eq!(fetch(&mut s, tag, 0, &[]).await.0, [person / 10]);
+    }
+}
+
+/// People go on writing while the relay stops. Whatever was answered with "accepted" is in the saved
+/// index: an older version deletes every envelope that the index doesn't know.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_normal_stop_saves_the_mail_of_the_last_moment() {
+    const WRITERS: u8 = 8;
+    const BOXES: u8 = 5;
+    let dir = tempfile::tempdir().unwrap();
+    let relay = veasna_relay::start(&config(dir.path())).await.unwrap();
+    let url: RelayUrl = format!("http://{}", relay.http_addr().unwrap()).parse().unwrap();
+    let id = *relay.endpoint().unwrap().endpoint.id().as_bytes();
+    let mut people = Vec::new();
+    for w in 0..WRITERS {
+        // Several mailboxes each, so that no limit per hour ends the writing before the stop does.
+        let (c, mut s) = session(&relay, &url, 2).await;
+        let mut boxes = Vec::new();
+        for b in 0..BOXES {
+            boxes.push(register_open(&mut s, &id, 2 + 2 * (w * BOXES + b)).await);
+        }
+        people.push((w, c, s, boxes));
+    }
+    let mut writers = Vec::new();
+    for (w, c, mut s, boxes) in people {
+        writers.push(tokio::spawn(async move {
+            let _c = c;
+            let mut accepted = Vec::new();
+            for n in 0u32.. {
+                let mut raw = [w + 1; 32];
+                raw[..4].copy_from_slice(&n.to_le_bytes());
+                let id = hex::encode(&raw);
+                let tag = &boxes[n as usize % boxes.len()];
+                let put = MailboxFrame::Put {
+                    envelopes: vec![
+                        serde_json::json!({"v": 1, "id": id, "mailbox_tag": tag, "ciphertext": "aa"}),
+                    ],
+                    passes: vec![],
+                    intros: vec![],
+                };
+                match tokio::time::timeout(Duration::from_secs(5), s.mailbox(&put)).await {
+                    Ok(Ok(MailboxFrame::PutResult { items })) => {
+                        assert!(items[0].ok, "{:?}", items[0]);
+                        accepted.push(id);
+                    }
+                    Ok(Ok(r)) => panic!("{r:?}"),
+                    _ => break,
+                }
+            }
+            accepted
+        }));
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    relay.shutdown().await;
+    let mut accepted = Vec::new();
+    for w in writers {
+        accepted.extend(w.await.unwrap());
+    }
+
+    let mailbox = config(dir.path()).endpoint.mailbox;
+    let (_db, saved) =
+        veasna_relay::mailbox_db::MailboxDb::open(&mailbox.state_file, mailbox.limits()).unwrap();
+    assert!(accepted.len() > 50, "too little mail: {}", accepted.len());
+    // The one in flight when a connection closed may be saved without its answer.
+    let held = saved.mail_count();
+    assert!(held >= accepted.len(), "{held} of {} saved", accepted.len());
 }
