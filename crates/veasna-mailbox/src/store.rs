@@ -552,6 +552,16 @@ impl Mailboxes {
         Ok(true)
     }
 
+    /// The file that holds this envelope, when envelopes are kept on disk. For a caller that flushes it.
+    pub fn mail_file(&self, id: &str) -> Option<std::path::PathBuf> {
+        self.spool.as_ref().map(|sp| sp.path(id))
+    }
+
+    /// Whether this envelope was here and was collected, replaced or ran out.
+    pub fn had_mail(&self, id: &str) -> bool {
+        !self.ids.contains_key(id) && self.old_stamps.contains_key(id)
+    }
+
     /// When mail taken at `at` expires: as its envelope says, at most the longest time mail is kept.
     fn expires_of(&self, wish_ms: Option<i64>, at: i64) -> i64 {
         let ttl_end = at + self.limits.mail_ttl_ms;
