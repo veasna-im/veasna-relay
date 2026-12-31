@@ -37,6 +37,12 @@ pub struct MailboxMeta {
     pub last_online_ms: i64,
     #[serde(default, skip_serializing_if = "is_zero_i64")]
     pub delegations_from_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings_at: Option<(i64, String)>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub wake_at: HashMap<String, i64>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub removed: HashMap<String, i64>,
 }
 
 impl Mailbox {
@@ -53,6 +59,9 @@ impl Mailbox {
             visibility: self.visibility,
             last_online_ms: self.last_online_ms,
             delegations_from_ms: self.delegations_from_ms,
+            settings_at: self.settings_at.clone(),
+            wake_at: self.wake_at.clone(),
+            removed: self.removed.clone(),
         }
     }
 
@@ -70,6 +79,9 @@ impl Mailbox {
             visibility: meta.visibility,
             last_online_ms: meta.last_online_ms,
             delegations_from_ms: meta.delegations_from_ms,
+            settings_at: meta.settings_at,
+            wake_at: meta.wake_at,
+            removed: meta.removed,
         }
     }
 }
