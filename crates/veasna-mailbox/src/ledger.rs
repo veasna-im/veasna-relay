@@ -1455,9 +1455,10 @@ impl Ledger {
             v.retain(|t| *t > now - DAY);
         }
         self.stamps.retain(|_, s| {
+            // Its signature was checked when it was stored.
             hex::decode(s)
-                .and_then(|b| rep::parse_stamp(&b))
-                .is_some_and(|s| s.expires_ms > now)
+                .and_then(|b| rep::stamp_expires_ms(&b))
+                .is_some_and(|until| until > now)
         });
         if before != (self.locked.len(), self.leases.len(), self.paused.len()) {
             self.dirty = true;
