@@ -275,6 +275,9 @@ impl EndpointHandle {
         }
         if let Some(m) = &self.mailbox {
             m.save();
+            // Nobody leaves mail any more: the envelope files reach the disk and no journal stays.
+            let flush = m.flush.clone();
+            let _ = tokio::task::spawn_blocking(move || flush.tidy(true)).await;
             if let Some(w) = &m.wake {
                 w.save_all();
             }
@@ -578,7 +581,14 @@ pub async fn spawn(
                     () = m.new_mailbox.notified() => true,
                 };
                 let m = m.clone();
-                let work = move || if early { m.save() } else { m.prune_and_save() };
+                let work = move || {
+                    if early {
+                        m.save();
+                    } else {
+                        m.prune_and_save();
+                        m.flush.tidy(false);
+                    }
+                };
                 if let Err(e) = tokio::task::spawn_blocking(work).await {
                     tracing::warn!("mailbox upkeep task failed: {e}");
                 }
@@ -702,6 +712,8 @@ pub struct MailboxService {
     /// New mailboxes that aren't in the saved index yet, each with the number of its registration.
     /// Changed only while `store` is locked, or after a save.
     unsaved: Mutex<std::collections::HashMap<String, u64>>,
+    /// Accepted mail is on the disk before its sender is told.
+    flush: Arc<crate::mail_flush::MailFlush>,
     /// Held by the one session that saves before a first mail; the others wait and share it.
     first_mail: tokio::sync::Mutex<()>,
     /// New mailboxes since the start.
@@ -888,6 +900,14 @@ impl MailboxService {
                 )
             })?;
         store.intro_issuers = cfg.intro_issuers.iter().filter_map(|k| mhex::key32(k)).collect();
+        // Before the folder is read: what a power cut took from it comes back from the journal.
+        let (flush, did) = crate::mail_flush::MailFlush::open(&cfg.mail_dir(), |id| store.had_mail(id));
+        if did.restored > 0 {
+            tracing::info!(
+                files = did.restored,
+                "mailbox envelopes: written back from the journal"
+            );
+        }
         // Envelopes on disk, only their index in memory (nokor-im/nokor#236).
         match store.open_spool(cfg.mail_dir(), now_ms()) {
             Ok(did) if did != Default::default() => {
@@ -942,6 +962,7 @@ impl MailboxService {
             db,
             save_lock: Mutex::new(()),
             unsaved: Mutex::new(Default::default()),
+            flush: Arc::new(flush),
             first_mail: tokio::sync::Mutex::new(()),
             registrations: Default::default(),
             public_url: public_url.to_string(),
@@ -1568,6 +1589,31 @@ impl MailboxService {
             secured: r.secured,
             passes: r.passes,
         })
+    }
+
+    /// Puts accepted mail on the disk before the sender hears "stored". When the disk doesn't take it,
+    /// the sender is told that it wasn't stored, and leaves it again later or elsewhere.
+    ///
+    /// `duplicate` also tells a sender that the mail is here, so it waits for the disk too: the first
+    /// copy may still be on its way there, or have failed.
+    async fn flush_accepted(&self, items: &mut [PutItem]) {
+        let here = |i: &PutItem| i.ok || i.reason == Refusal::Duplicate.as_str();
+        let files = {
+            let s = self.lock();
+            items
+                .iter()
+                .filter(|i| here(i))
+                .filter_map(|i| s.mail_file(&i.id))
+                .collect()
+        };
+        if self.flush.flush(files).await {
+            return;
+        }
+        for i in items.iter_mut().filter(|i| here(i)) {
+            i.ok = false;
+            i.reason = Refusal::Full.as_str().into();
+            i.stamp = None;
+        }
     }
 
     fn put(
@@ -2515,9 +2561,9 @@ async fn serve_session(
                         mb.save_new_mailboxes(&envelopes).await;
                         let est_bytes: usize = envelopes.len().saturating_mul(1024);
                         if let Some(_permit) = ctx.guard.try_reserve_inflight(est_bytes) {
-                            serde_json::to_value(MailboxFrame::PutResult {
-                                items: mb.put(envelopes, passes, intros, &sender, level, traced),
-                            })?
+                            let mut items = mb.put(envelopes, passes, intros, &sender, level, traced);
+                            mb.flush_accepted(&mut items).await;
+                            serde_json::to_value(MailboxFrame::PutResult { items })?
                         } else {
                             err("overloaded", "relay busy")
                         }
