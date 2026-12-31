@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+- **Less idle work with reputation on**: the clean-up every 30 s checked the signature of every stored score stamp again. It now looks only at the time each runs out; the signature was checked or made here when the stamp was stored. No change to the files or the protocol.
+
 - **Signed settings** (`signed_settings`, PROTOCOL.md): a device can change who may leave it mail, who sees its status and its wake-up with a document it signed, handed over by any session, so it needs none of its own. The newest document counts, a removed device is refused, and whoever carries a document gains no right by it. The mailbox database gets optional fields only: an older version reads it and ignores them.
 
 - **Wake-ups for sleeping phones** (`[endpoint.wake]`, off by default; PROTOCOL.md `push_wake`): a phone gives the relay a random code from a wake gateway, and when a contact leaves it a message, the relay asks that gateway to send an empty push. The relay calls only gateways listed in its configuration, wakes ever more rarely while nobody fetches, and never for control mail. Codes are kept in `wake.json` next to the mailbox (written only when something changed); the mailbox database is unchanged, so an older version can run again with it. **Going back to an older version:** remove `[endpoint.wake]` from the configuration first, because that version refuses to start with a section it doesn't know. Off: `push_wake` isn't offered and `wake_set` answers `unknown`.
