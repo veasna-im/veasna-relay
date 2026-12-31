@@ -367,11 +367,18 @@ fn journals(dir: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(out)
 }
 
-/// Names the time since the system started; empty where that isn't known (then journals are always read).
+/// Names the time since the system started; empty where that isn't known (then journals are always read,
+/// and mail collected shortly before a crash is offered once more).
 fn system_run() -> String {
-    std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
-        .map(|s| s.trim().to_string())
-        .unwrap_or_default()
+    let id = if cfg!(target_os = "macos") {
+        std::process::Command::new("/usr/sbin/sysctl")
+            .args(["-n", "kern.bootsessionuuid"])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+    } else {
+        std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+    };
+    id.map(|s| s.trim().to_string()).unwrap_or_default()
 }
 
 /// A new file's name is on the disk only once its folder is.
