@@ -652,18 +652,36 @@ struct Extra {
     ip: u32,
 }
 
-const EXTRA_STATUS: Extra = Extra {
-    name: "xstatus",
-    mailbox: veasna_mailbox::delegate::MAILBOX_STATUS_PER_MINUTE,
-    endpoint: veasna_mailbox::delegate::MAX_EXTRA_STATUS,
-    ip: veasna_mailbox::delegate::MAX_EXTRA_STATUS_PER_IP,
-};
-const EXTRA_LOOKUPS: Extra = Extra {
-    name: "xlookup",
-    mailbox: veasna_mailbox::delegate::MAILBOX_LOOKUPS_PER_MINUTE,
-    endpoint: veasna_mailbox::delegate::MAX_EXTRA_LOOKUPS,
-    ip: veasna_mailbox::delegate::MAX_EXTRA_LOOKUPS_PER_IP,
-};
+/// The questions a delegate may ask beyond its own limits (`[endpoint.mailbox.delegate_limits]`).
+struct DelegateExtra {
+    status: Extra,
+    lookups: Extra,
+    real_use_ms: i64,
+}
+
+impl DelegateExtra {
+    fn new(c: &crate::config::DelegateLimits) -> Self {
+        Self {
+            status: Extra {
+                name: "xstatus",
+                mailbox: c.status_per_mailbox,
+                endpoint: c
+                    .max_status
+                    .saturating_sub(veasna_mailbox::status::STATUS_PER_MINUTE),
+                ip: c.max_extra_status_per_address,
+            },
+            lookups: Extra {
+                name: "xlookup",
+                mailbox: c.lookups_per_mailbox,
+                endpoint: c
+                    .max_lookups
+                    .saturating_sub(veasna_mailbox::presence::LOOKUPS_PER_MINUTE),
+                ip: c.max_extra_lookups_per_address,
+            },
+            real_use_ms: i64::from(c.real_use_days.max(1)) * 86_400_000,
+        }
+    }
+}
 
 /// The secured mailbox of this relay (`veasna-mailbox`), shared by all sessions.
 pub struct MailboxService {
@@ -678,6 +696,7 @@ pub struct MailboxService {
     signer: SeedSigner,
     relay_id: [u8; 32],
     pub assist: bool,
+    extra: DelegateExtra,
     db: crate::mailbox_db::MailboxDb,
     save_lock: Mutex<()>,
     /// New mailboxes that aren't in the saved index yet, each with the number of its registration.
@@ -919,6 +938,7 @@ impl MailboxService {
             signer: SeedSigner(key.to_bytes()),
             relay_id: *key.public().as_bytes(),
             assist: cfg.assist,
+            extra: DelegateExtra::new(&cfg.delegate_limits),
             db,
             save_lock: Mutex::new(()),
             unsaved: Mutex::new(Default::default()),
@@ -1149,10 +1169,8 @@ impl MailboxService {
         }
     }
 
-    /// Answers a `status` frame. A mesh relay asks its peers (`hops: 1`, never further) about
-    /// people it has no better answer for, keeping each peer answer 30 s.
-    /// Takes one question from the share of a delegated mailbox, once the asking endpoint's own limit is
-    /// spent ([`veasna_mailbox::delegate::MAILBOX_STATUS_PER_MINUTE`]).
+    /// Takes one question from the share of a delegated mailbox, once the asking endpoint's own limit
+    /// is spent.
     fn allow_extra(
         &self,
         x: &Extra,
@@ -1165,7 +1183,10 @@ impl MailboxService {
         let ip = ip.map_or("?".into(), network_of);
         let real: Vec<&String> = {
             let s = self.lock();
-            delegated.iter().filter(|t| s.in_real_use(t, now)).collect()
+            delegated
+                .iter()
+                .filter(|t| s.in_real_use(t, self.extra.real_use_ms, now))
+                .collect()
         };
         let mut b = self.beats();
         !real.is_empty()
@@ -1180,14 +1201,19 @@ impl MailboxService {
     fn limits_with(&self, delegated: &HashSet<String>) -> (u32, u32) {
         let now = now_ms();
         let s = self.lock();
-        let n = delegated.iter().filter(|t| s.in_real_use(t, now)).count() as u32;
+        let n = delegated
+            .iter()
+            .filter(|t| s.in_real_use(t, self.extra.real_use_ms, now))
+            .count() as u32;
+        let more = |x: &Extra| n.saturating_mul(x.mailbox).min(x.endpoint).min(x.ip);
         (
-            veasna_mailbox::status::STATUS_PER_MINUTE + (n * EXTRA_STATUS.mailbox).min(EXTRA_STATUS.endpoint),
-            veasna_mailbox::presence::LOOKUPS_PER_MINUTE
-                + (n * EXTRA_LOOKUPS.mailbox).min(EXTRA_LOOKUPS.endpoint),
+            veasna_mailbox::status::STATUS_PER_MINUTE + more(&self.extra.status),
+            veasna_mailbox::presence::LOOKUPS_PER_MINUTE + more(&self.extra.lookups),
         )
     }
 
+    /// Answers a `status` frame. A mesh relay asks its peers (`hops: 1`, never further) about
+    /// people it has no better answer for, keeping each peer answer 30 s.
     async fn status(
         &self,
         items: Vec<veasna_mailbox::status::StatusAsk>,
@@ -1212,7 +1238,7 @@ impl MailboxService {
                 let base = self
                     .beats()
                     .allow(&format!("status:{sender}"), STATUS_PER_MINUTE, now);
-                if !base && !self.allow_extra(&EXTRA_STATUS, delegated, sender, ip, now) {
+                if !base && !self.allow_extra(&self.extra.status, delegated, sender, ip, now) {
                     self.strike(sender, ip, 1, now);
                     return err("rate_limited", "too many status questions; try again in a minute");
                 }
@@ -1317,7 +1343,7 @@ impl MailboxService {
                 );
             }
         } else if !self.presence().allow(&format!("ep:{asker}"), now)
-            && !self.allow_extra(&EXTRA_LOOKUPS, delegated, asker, ip, now)
+            && !self.allow_extra(&self.extra.lookups, delegated, asker, ip, now)
         {
             self.counters
                 .lookups_rate_limited
@@ -2816,7 +2842,7 @@ mod tests {
 
     #[test]
     fn limits_grow_only_with_mailboxes_in_real_use_and_end() {
-        use veasna_mailbox::{cert::sign_device_cert, delegate as d, verify_device_cert};
+        use veasna_mailbox::{cert::sign_device_cert, verify_device_cert};
         const DAY: i64 = 24 * 3_600_000;
         let dir = tempfile::tempdir().unwrap();
         let cfg = crate::config::MailboxSection {
@@ -2840,7 +2866,7 @@ mod tests {
         let ip = |n: u8| Some(std::net::IpAddr::from([10, 0, 0, n]));
         let take = |boxes: &HashSet<String>, ep: &str, ip, at: i64| {
             (0..5_000)
-                .take_while(|_| mb.allow_extra(&EXTRA_STATUS, boxes, ep, ip, at))
+                .take_while(|_| mb.allow_extra(&mb.extra.status, boxes, ep, ip, at))
                 .count() as u32
         };
         // Made up today, or made up long ago and never used again: they give nothing.
@@ -2861,23 +2887,25 @@ mod tests {
         assert_eq!(take(&two, "a", ip(1), now + 60_000), 60);
         // However many there are, an endpoint and an address have an end.
         let many: HashSet<String> = (400..600).map(|n| mailbox(n, now - 8 * DAY, now)).collect();
-        assert_eq!(
-            mb.limits_with(&many),
-            (120 + d::MAX_EXTRA_STATUS, 60 + d::MAX_EXTRA_LOOKUPS)
-        );
+        assert_eq!(mb.limits_with(&many), (1_200, 600));
         let at = now + 200_000;
         let got: Vec<u32> = ["c", "d", "e"]
             .iter()
             .map(|ep| take(&many, ep, ip(3), at))
             .collect();
-        assert_eq!(
-            got,
-            [
-                d::MAX_EXTRA_STATUS,
-                d::MAX_EXTRA_STATUS_PER_IP - d::MAX_EXTRA_STATUS,
-                0
-            ]
-        );
+        assert_eq!(got, [1_080, 1_080, 0]);
+        // The relay's own settings count; with 0 for each mailbox everybody has the same limits.
+        let off = crate::config::DelegateLimits {
+            status_per_mailbox: 0,
+            lookups_per_mailbox: 0,
+            ..Default::default()
+        };
+        let mb = MailboxService {
+            extra: DelegateExtra::new(&off),
+            ..mb
+        };
+        assert_eq!(mb.limits_with(&many), (120, 60));
+        assert!(!mb.allow_extra(&mb.extra.status, &many, "f", ip(4), at));
         let v6 = |last: u16| std::net::IpAddr::from([0x2001, 0xdb8, 1, 2, 3, 4, 5, last]);
         assert_eq!(network_of(v6(1)), network_of(v6(2)));
     }

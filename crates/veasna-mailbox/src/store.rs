@@ -816,12 +816,12 @@ impl Mailboxes {
         }
     }
 
-    /// Whether this mailbox is more than a name: registered here for a week, used after its first hour
-    /// and in the last two weeks, and no visitor's.
-    pub fn in_real_use(&self, tag: &str, now: i64) -> bool {
+    /// Whether this mailbox is more than a name: registered here for `after_ms`, used after its first
+    /// hour and in the last two weeks, and no visitor's.
+    pub fn in_real_use(&self, tag: &str, after_ms: i64, now: i64) -> bool {
         self.boxes.get(tag).is_some_and(|b| {
             !b.visitor
-                && now - b.registered_ms >= crate::delegate::REAL_USE_AFTER_MS
+                && now - b.registered_ms >= after_ms
                 && b.last_seen_ms - b.registered_ms >= FIRST_USE_MS
                 && now - b.last_seen_ms <= crate::status::STATUS_KEEP_MS
         })

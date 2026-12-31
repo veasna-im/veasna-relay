@@ -701,6 +701,42 @@ pub struct MailboxSection {
     pub badge_max_mib: usize,
     #[serde(default = "default_badge_mail")]
     pub badge_max_mail: usize,
+    /// How much more a delegate may ask for the mailboxes it looks after.
+    #[serde(default)]
+    pub delegate_limits: DelegateLimits,
+}
+
+/// `[endpoint.mailbox.delegate_limits]`: a delegate asks for many people from one endpoint, so its
+/// limits for status questions and lookups grow with the mailboxes delegated to it. Only a mailbox in
+/// real use counts, and it has one share a minute, however many delegates it names.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DelegateLimits {
+    /// People more a minute (`status`) and lookups more a minute, for each mailbox. 0: none.
+    pub status_per_mailbox: u32,
+    pub lookups_per_mailbox: u32,
+    /// Most a minute for one endpoint, with its own 120 and 60.
+    pub max_status: u32,
+    pub max_lookups: u32,
+    /// Most a minute beyond their own limits for all endpoints of one address (IPv6: one /64).
+    pub max_extra_status_per_address: u32,
+    pub max_extra_lookups_per_address: u32,
+    /// Days a mailbox must have been registered here before it counts (at least 1).
+    pub real_use_days: u32,
+}
+
+impl Default for DelegateLimits {
+    fn default() -> Self {
+        Self {
+            status_per_mailbox: 30,
+            lookups_per_mailbox: 15,
+            max_status: 1_200,
+            max_lookups: 600,
+            max_extra_status_per_address: 2_160,
+            max_extra_lookups_per_address: 1_080,
+            real_use_days: 7,
+        }
+    }
 }
 
 impl Default for MailboxSection {
@@ -719,6 +755,7 @@ impl Default for MailboxSection {
             intro_issuers: Vec::new(),
             badge_max_mib: default_badge_mib(),
             badge_max_mail: default_badge_mail(),
+            delegate_limits: DelegateLimits::default(),
         }
     }
 }
