@@ -15,6 +15,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use veasna_mailbox::{
     MailPass,
     cert::sign_device_cert,
+    delegate::sign_delegation,
     derive_pass_seed, hex, mailbox_tag, pass_public,
     proto::{MailboxFrame, sign_register},
     wake::{WakeRequest, wake_msg},
@@ -270,6 +271,69 @@ async fn a_code_survives_a_restart() {
     let (_a, mut alice) = session(&r, &url).await;
     assert!(put(&mut alice, 1, "message", pass_for(1)).await);
     wait_for(&asked, 1).await;
+}
+
+/// A phone that has no session here and reads through a delegate: not woken for what it got. What the
+/// delegate itself read or acknowledged doesn't count, since another device may have asked for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delegate_says_which_device_got_the_mail() {
+    let dir = tempfile::tempdir().unwrap();
+    let (gw, asked) = gateway().await;
+    let (r, url) = relay(dir.path(), Some(&gw)).await;
+    let relay_id = *r.endpoint().unwrap().endpoint.id().as_bytes();
+    let (_p, mut phone) = session(&r, &url).await;
+    register(&r, &mut phone).await;
+    assert_eq!(phone.request(&wake_set(&gw)).await.unwrap()["on"], true);
+    drop(phone);
+
+    let (h, mut helper) = session(&r, &url).await;
+    let device = hex::encode(&veasna_mailbox::ed::public(&DEVICE));
+    let got =
+        |seq: u64| json!({"t": "wake_got", "items": [{"mailbox": tag(), "device": device, "seq": seq}]});
+    // Not for a device that didn't ask it to read.
+    let e = helper.request(&got(u64::MAX)).await.unwrap();
+    assert_eq!((&e["t"], &e["taken"]), (&json!("wake_got_ok"), &json!(0)), "{e}");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let mailbox = mailbox_tag(&veasna_mailbox::ed::public(&ROOT));
+    let d = sign_delegation(&DEVICE, &relay_id, &mailbox, h.id().as_bytes(), now, now + 60_000);
+    let e = helper
+        .mailbox(&MailboxFrame::Delegate { delegations: vec![d] })
+        .await
+        .unwrap();
+    assert!(
+        matches!(&e, MailboxFrame::Delegated { results, .. } if results[0].ok),
+        "{e:?}"
+    );
+    // More than there is counts as all there is: the next message still wakes.
+    assert_eq!(helper.request(&got(u64::MAX)).await.unwrap()["taken"], 1);
+
+    let (_a, mut alice) = session(&r, &url).await;
+    assert!(put(&mut alice, 1, "message", pass_for(1)).await);
+    let fetch = |ack: Vec<String>| MailboxFrame::Fetch {
+        mailbox: tag(),
+        since_seq: 0,
+        ack,
+    };
+    let MailboxFrame::Mail { next_seq, .. } = helper.mailbox(&fetch(vec![])).await.unwrap() else {
+        panic!()
+    };
+    assert_eq!(helper.request(&got(next_seq)).await.unwrap()["taken"], 1);
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    assert_eq!(asked.lock().unwrap().len(), 0, "the phone has it");
+
+    assert!(put(&mut alice, 2, "message", pass_for(2)).await);
+    helper.mailbox(&fetch(vec![hex::encode(&[2; 32])])).await.unwrap();
+    let done = async {
+        while asked.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), done)
+        .await
+        .expect("a wake: nobody said that the phone got the second message");
 }
 
 /// The relay stops within the minute between two wakes: the second goes out after the next start.

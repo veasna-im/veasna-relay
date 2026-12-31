@@ -98,6 +98,72 @@ fn a_frozen_app_with_an_open_connection_is_woken() {
     assert_eq!(w.take_due(t + ONLINE_GRACE_MS).len(), 1);
 }
 
+/// The phone reads through a delegate only: no wake for what it got, and the pauses stay short.
+#[test]
+fn a_phone_that_reads_through_a_delegate_is_not_woken_for_it() {
+    let mut w = phone();
+    let start = 10 * MINUTE;
+    w.helped(TAG, DEV, 1);
+    for i in 1..=100 {
+        let now = start + i * MINUTE;
+        message(&mut w, i as u64, now);
+        assert!(
+            w.take_due(now + ONLINE_GRACE_MS - 1).is_empty(),
+            "time to hand it over"
+        );
+        w.got(TAG, DEV, i as u64);
+        assert!(w.take_due(now + ONLINE_GRACE_MS).is_empty());
+    }
+    // Then it sleeps: woken for the next message, and again after a minute.
+    let now = start + 200 * MINUTE;
+    for (seq, at) in [(101, now), (102, now + MINUTE)] {
+        message(&mut w, seq, at);
+        let due = w.take_due(at + ONLINE_GRACE_MS);
+        assert_eq!(due.len(), 1, "message {seq}");
+        w.answered(&due[0], WakeResult::Sent, 0, at + ONLINE_GRACE_MS);
+    }
+    // It got them after the wake: the pause is a minute again, not five.
+    w.got(TAG, DEV, 102);
+    message(&mut w, 103, now + 2 * MINUTE);
+    assert_eq!(w.take_due(now + 2 * MINUTE + ONLINE_GRACE_MS).len(), 1);
+}
+
+/// Settles: a delegate that says the same again and again doesn't shorten the pauses of a phone that
+/// never answers, and what another device got changes nothing for the phone.
+#[test]
+fn the_same_report_again_does_not_wake_more_often() {
+    let mut w = phone();
+    let start = 10 * MINUTE;
+    w.helped(TAG, DEV, 1);
+    w.helped(TAG, "d2", 1);
+    w.got(TAG, DEV, 1);
+    let mut wakes = 0;
+    for i in 0..8640i64 {
+        let now = start + i * 10_000;
+        message(&mut w, i as u64 + 2, now);
+        w.got(TAG, DEV, 1);
+        w.got(TAG, "d2", i as u64 + 2);
+        for d in w.take_due(now) {
+            assert_eq!(d.device.1, DEV);
+            w.answered(&d, WakeResult::Sent, 0, now);
+            wakes += 1;
+        }
+    }
+    assert!((20..=27).contains(&wakes), "{wakes} wakes in a day");
+}
+
+#[test]
+fn a_delegate_does_not_keep_an_old_code() {
+    let mut w = phone();
+    w.helped(TAG, DEV, 1);
+    message(&mut w, 5, KEEP_MS - 1);
+    w.prune(KEEP_MS);
+    assert_eq!(w.count(), 0);
+    assert!(w.take_due(KEEP_MS + MINUTE).is_empty());
+    w.session_ended(1);
+    assert!(w.devices.is_empty());
+}
+
 #[test]
 fn unfetched_mail_wakes_ever_more_rarely() {
     let mut w = phone();

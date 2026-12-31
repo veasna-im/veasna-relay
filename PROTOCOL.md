@@ -510,7 +510,7 @@ pack it reads.
 ### Wake-ups (`push_wake`)
 
 Off unless the relay's operator turns it on (`[endpoint.wake]`; features then include
-`"push_wake"`). A phone's app sleeps, and only the phone maker's push service can wake it. A **wake
+`"push_wake"` and `"wake_got"`). A phone's app sleeps, and only the phone maker's push service can wake it. A **wake
 gateway** is a server that may use that service for the app. The relay tells the gateway that mail
 waits, and the gateway sends an **empty** push; the app then opens a session here and fetches.
 
@@ -519,7 +519,10 @@ waits, and the gateway sends an **empty** push; the app then opens a session her
 | client → relay | `{"t":"wake_set","mailbox":"…","gateway":"https://…","code":"…","passes":["…"]}` | Wake this device through that gateway. `code`: 32 random bytes (hex) that the gateway made for this device and this relay. `passes`: public halves of the contact passes that may wake (at most 1,000; a longer list is refused). Replaces what the device set before; an empty `code` withdraws it |
 | relay → client | `{"t":"wake_state","mailbox":"…","on":true,"reason":""}` | `on: false` with `reason` `gateway` (not one of the operator's) or `invalid` |
 
-Only for a mailbox that the device registered itself in this session (else `forbidden`), at most 20
+| delegate → relay | `{"t":"wake_got","items":[{"mailbox","device","seq"}]}` | These devices got all mail up to `seq` from the delegate (at most 64 items). Counts like the device's own `fetch` for the wakes below, and for nothing else |
+| relay → delegate | `{"t":"wake_got_ok","taken":1}` | How many items were taken: only devices whose delegation this session showed (*Delegations*) |
+
+`wake_set`: only for a mailbox that the device registered itself in this session (else `forbidden`), at most 20
 times in 10 minutes (else `rate_limited`). At most 4
 devices of a mailbox; a fifth takes the place of the one whose code is the oldest, if that wasn't given
 again for 3 days, else it is `invalid`. A code that another device here uses is refused, so a stolen one is no use. A code not given again for 30 days is
@@ -536,6 +539,12 @@ signature it checked, and the device didn't fetch it. A device with an open sess
 so. All mail that waits shares one wake, sent after a random delay of up to 3 s. The next one
 comes no sooner than 1 minute later, and while the device doesn't fetch, after 5, 30 and then every
 60 minutes, and only for new mail.
+
+**A device that reads through a delegate** has the same 15 s while the delegate's session is open. The
+delegate's own `fetch` and acknowledgements don't count as the device's: a computer may have the mail
+while the phone sleeps. So the delegate says with `wake_got` which device got the mail. Only a higher
+`seq` than before counts, so repeating it doesn't shorten the pauses of a phone that doesn't answer. A
+delegate that doesn't send it costs its people wakes they didn't need, never a missing one.
 
 **The request:** `POST {gateway}/push/v1/wake` with
 `{"v":1,"relay":"<endpoint id>","at_ms":…,"codes":["…"],"sig":"…"}`, at most 100 codes,

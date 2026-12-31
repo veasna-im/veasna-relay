@@ -1670,6 +1670,11 @@ impl Mailboxes {
         n
     }
 
+    /// The highest seq given to any mail so far.
+    pub fn newest_seq(&self) -> u64 {
+        self.next_seq.saturating_sub(1)
+    }
+
     /// Highest seq held for a mailbox (for waiters).
     pub fn last_seq(&self, mailbox: &str) -> u64 {
         hex::key32(mailbox)
