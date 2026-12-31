@@ -850,6 +850,11 @@ impl Mailboxes {
         if b.pq_keys.get(&s.device).is_some_and(|k| !s.signed_by_pq(k)) {
             return Err(SettingsRefusal::Invalid);
         }
+        // Set while the relay's own clock was wrong: it must not block every later change.
+        let ahead = now + crate::settings::MAX_SKEW_MS;
+        b.settings_at = b.settings_at.take().filter(|(at, _)| *at <= ahead);
+        b.wake_at.retain(|_, at| *at <= ahead);
+        let registered = registered.min(now);
         let new_notices: Vec<_> = s
             .removed
             .iter()

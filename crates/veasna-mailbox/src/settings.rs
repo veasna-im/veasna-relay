@@ -409,6 +409,34 @@ mod tests {
     }
 
     #[test]
+    fn a_time_far_ahead_blocks_nobody_for_good() {
+        // The relay's own clock was a year ahead when the phone registered and changed something.
+        let wrong = NOW + 365 * DAY;
+        let mut m = store(&[&PHONE], wrong);
+        let set = |n: u8, at| SettingsDoc {
+            passes: passes(n),
+            ..doc(&PHONE, at)
+        };
+        give(&mut m, &PHONE, &set(1, wrong + 1), wrong + 1).unwrap();
+        // Set right again: the next document counts, and so does the order from then on.
+        give(&mut m, &PHONE, &set(2, NOW), NOW).unwrap();
+        assert!(mailbox(&m).passes.contains(&hex::encode(&[2; 32])));
+        assert_eq!(
+            give(&mut m, &PHONE, &set(3, NOW - 1), NOW + 5),
+            Err(SettingsRefusal::Old)
+        );
+        // A phone two minutes ahead holds another device up for those two minutes only.
+        let ahead = NOW + MAX_SKEW_MS;
+        give(&mut m, &PHONE, &set(4, ahead), NOW + 5).unwrap();
+        assert_eq!(
+            give(&mut m, &PHONE, &set(5, NOW + 10), NOW + 10),
+            Err(SettingsRefusal::Old)
+        );
+        give(&mut m, &PHONE, &set(5, ahead + 1), ahead + 1).unwrap();
+        assert!(mailbox(&m).passes.contains(&hex::encode(&[5; 32])));
+    }
+
+    #[test]
     fn it_renews_a_registration_but_makes_none_and_replaying_extends_nothing() {
         let mut m = store(&[&PHONE], NOW);
         assert_eq!(
