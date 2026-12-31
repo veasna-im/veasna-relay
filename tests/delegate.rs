@@ -207,7 +207,7 @@ async fn an_agent_watches_and_fetches_a_delegated_mailbox() {
         })
         .await
         .unwrap();
-    let MailboxFrame::Delegated { results } = r else {
+    let MailboxFrame::Delegated { results, .. } = r else {
         panic!("{r:?}")
     };
     let reasons: Vec<&str> = results
@@ -419,7 +419,7 @@ async fn a_revoked_or_expired_token_is_refused() {
         })
         .await
         .unwrap();
-    let MailboxFrame::Delegated { results } = r else {
+    let MailboxFrame::Delegated { results, .. } = r else {
         panic!("{r:?}")
     };
     let got: Vec<(bool, &str)> = results.iter().map(|r| (r.ok, r.reason.as_str())).collect();
@@ -577,7 +577,7 @@ async fn lite_keeps_working_with_a_delegate_on_the_same_mailbox() {
         .await
         .unwrap();
     assert!(
-        matches!(&r, MailboxFrame::Delegated { results } if results[0].ok),
+        matches!(&r, MailboxFrame::Delegated { results, .. } if results[0].ok),
         "{r:?}"
     );
 

@@ -597,6 +597,14 @@ pub fn parse_stamp(b: &[u8]) -> Option<Stamp> {
     .then_some(s)
 }
 
+/// When a stamp that [`parse_stamp`] accepted before runs out. Reads the time only: checking the
+/// signature of every stored stamp again at each clean-up costs far more than the clean-up.
+pub fn stamp_expires_ms(b: &[u8]) -> Option<i64> {
+    let end = b.len().checked_sub(64 + 32)?;
+    let at = b.get(end.checked_sub(8)?..end)?;
+    i64::try_from(u64::from_be_bytes(at.try_into().ok()?)).ok()
+}
+
 pub fn make_stamp(relay_seed: &[u8; 32], s: &Stamp) -> Vec<u8> {
     let mut b = MAGIC_SCORE.to_vec();
     b.extend_from_slice(&s.subject);
@@ -834,6 +842,8 @@ mod tests {
         let m = parse_move(&h("identity_move")).unwrap();
         assert_eq!((m.old, m.new), (alice, bob));
         let s = parse_stamp(&h("score_stamp")).unwrap();
+        assert_eq!(stamp_expires_ms(&h("score_stamp")), Some(s.expires_ms));
+        assert_eq!(stamp_expires_ms(&[0; 103]), None);
         assert_eq!(
             (s.score, s.level, s.witnesses, s.name.as_str()),
             (105, 1, 3, "sok77")

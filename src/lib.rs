@@ -11,6 +11,7 @@ pub mod endpoint;
 pub mod files;
 pub mod front;
 pub mod health;
+pub mod mail_flush;
 pub mod mailbox_db;
 pub mod presence_mesh;
 pub mod reload;

@@ -417,6 +417,50 @@ Rules:
 - **Nothing here can loop:** a delegate only reads mail and acknowledges it; the relay never sends
   mail anywhere on its own.
 
+**More questions for a delegate.** A delegate asks about the contacts of many people from one endpoint, so
+its limits for `status` (120 people a minute) and `lookup` (60) grow by 30 and 15 for each mailbox
+delegated in the session, up to 1,200 and 600 (defaults of `[endpoint.mailbox.delegate_limits]`). `delegated` says what applies now: `status_per_minute`,
+`lookups_per_minute` (absent: an older relay, 120 and 60).
+
+- Only mailboxes in real use count: registered here for 7 days, used after the first hour and in the last
+  14 days, not a visitor's. Registering many mailboxes gives nothing.
+- A mailbox has one share a minute, whichever endpoint uses it, so naming many delegates multiplies nothing.
+- All endpoints of one address (IPv6: one /64) together get at most 2,160 and 1,080 beyond their own limits.
+- Every question still needs the contact's pass, and the budget per pass (60 a minute) stays.
+
+### Signed settings (`signed_settings`)
+
+Offered with the mailbox. `register` and `wake_set` count only in a device's own session. A device
+that has none (its person's LAN agent fetches the mail, see *Delegations*) signs the change, and any
+session may hand it over. The carrier can delay or drop a document, but not change or invent one, and
+gets no right by it. Code: `crates/veasna-mailbox/src/settings.rs`.
+
+| Direction | Frame | Meaning |
+|---|---|---|
+| client → relay | `{"t":"settings_put","items":[{"doc","sig","pq_sig"?}]}` | At most 8 documents. `doc`: JSON text of at most 384 KiB; `sig = Ed25519(device signing key, "veasna-relay-settings-v1\0" ‖ doc)`; `pq_sig`: ML-DSA-65 over the same bytes, context `veasna-relay-settings-pq-v1`, needed when the device registered with an ML-DSA key |
+| relay → client | `{"t":"settings_ok","results":[{"result","now_ms","at_ms"}]}` | One result each: `ok`, `old` (nothing in it is newer), `future` (over 2 minutes ahead), `expired`, `invalid`, `too_large`, `not_registered`, `removed`, `busy` or `wake` (the rest was taken, the wake-up not). `now_ms`: the relay's clock; `at_ms`: the newest held |
+
+`doc` is `{"v":1,"relay","mailbox","cert","at_ms","expires_ms",…}` (relay endpoint id, mailbox tag and
+device certificate in hex; at most 14 days between the times) with any of:
+
+- `passes`, `visibility`: as in `register`, for the whole mailbox;
+- `wake`: answered `wake`, this version has no wake-ups;
+- `removed`: at most 16 removal notices in hex, `"imcloud-drevk-v1" ‖ root key (32) ‖ device key (32) ‖
+  sequence (8 BE) ‖ ms (8 BE) ‖ Ed25519 by the root key (64)`.
+
+Rules:
+
+- **Never a new mailbox.** The mailbox exists here and the device registered it here in the last 14
+  days. A document renews that up to its own `at_ms` only, so showing an old one again extends nothing.
+- **The newest counts:** for the whole mailbox the larger (`at_ms`, device key); for a wake-up the
+  larger `at_ms` of that device. A `register` with passes is newer than everything before it. A device
+  whose clock is behind signs again with the held `at_ms` plus 1.
+- **Removed devices** lose their registration, wake-up and open sessions here. Their documents,
+  registrations and delegations are refused for 400 days. Only the person's root key can remove.
+- **Limits:** 6 documents a minute per mailbox. A document that is `invalid`, `too_large`,
+  `not_registered`, `removed` or `busy` is a strike against whoever handed it over, as for beats.
+- **Nothing here can loop:** the relay only answers; it never sends a document on.
+
 ### Stickers (`stickers`)
 
 Offered with the mailbox unless the relay turns it off (`[endpoint.stickers] enabled = false`;

@@ -100,6 +100,7 @@ pub fn features(mailbox: bool, assist: bool, rendezvous: bool) -> Vec<String> {
         f.push("presence_beat".into());
         f.push("presence_status".into());
         f.push("delegate".into());
+        f.push("signed_settings".into());
         if assist {
             f.push("assist".into());
         }
@@ -265,6 +266,9 @@ impl EndpointHandle {
         }
         if let Some(m) = &self.mailbox {
             m.save();
+            // Nobody leaves mail any more: the envelope files reach the disk and no journal stays.
+            let flush = m.flush.clone();
+            let _ = tokio::task::spawn_blocking(move || flush.tidy(true)).await;
         }
         if let Some(r) = &self.reputation {
             r.shutdown();
@@ -520,7 +524,14 @@ pub async fn spawn(
                     () = m.new_mailbox.notified() => true,
                 };
                 let m = m.clone();
-                let work = move || if early { m.save() } else { m.prune_and_save() };
+                let work = move || {
+                    if early {
+                        m.save();
+                    } else {
+                        m.prune_and_save();
+                        m.flush.tidy(false);
+                    }
+                };
                 if let Err(e) = tokio::task::spawn_blocking(work).await {
                     tracing::warn!("mailbox upkeep task failed: {e}");
                 }
@@ -574,6 +585,56 @@ pub(crate) fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+/// An address as limits count it: one IPv6 line has a whole /64.
+fn network_of(ip: std::net::IpAddr) -> String {
+    match ip.to_canonical() {
+        std::net::IpAddr::V6(v) => {
+            let s = v.segments();
+            format!("{:x}:{:x}:{:x}:{:x}", s[0], s[1], s[2], s[3])
+        }
+        v4 => v4.to_string(),
+    }
+}
+
+/// Limits of the questions beyond an endpoint's own limit ([`MailboxService::allow_extra`]).
+struct Extra {
+    name: &'static str,
+    mailbox: u32,
+    endpoint: u32,
+    ip: u32,
+}
+
+/// The questions a delegate may ask beyond its own limits (`[endpoint.mailbox.delegate_limits]`).
+struct DelegateExtra {
+    status: Extra,
+    lookups: Extra,
+    real_use_ms: i64,
+}
+
+impl DelegateExtra {
+    fn new(c: &crate::config::DelegateLimits) -> Self {
+        Self {
+            status: Extra {
+                name: "xstatus",
+                mailbox: c.status_per_mailbox,
+                endpoint: c
+                    .max_status
+                    .saturating_sub(veasna_mailbox::status::STATUS_PER_MINUTE),
+                ip: c.max_extra_status_per_address,
+            },
+            lookups: Extra {
+                name: "xlookup",
+                mailbox: c.lookups_per_mailbox,
+                endpoint: c
+                    .max_lookups
+                    .saturating_sub(veasna_mailbox::presence::LOOKUPS_PER_MINUTE),
+                ip: c.max_extra_lookups_per_address,
+            },
+            real_use_ms: i64::from(c.real_use_days.max(1)) * 86_400_000,
+        }
+    }
+}
+
 /// The secured mailbox of this relay (`veasna-mailbox`), shared by all sessions.
 pub struct MailboxService {
     store: Mutex<Mailboxes>,
@@ -587,11 +648,14 @@ pub struct MailboxService {
     signer: SeedSigner,
     relay_id: [u8; 32],
     pub assist: bool,
+    extra: DelegateExtra,
     db: crate::mailbox_db::MailboxDb,
     save_lock: Mutex<()>,
     /// New mailboxes that aren't in the saved index yet, each with the number of its registration.
     /// Changed only while `store` is locked, or after a save.
     unsaved: Mutex<std::collections::HashMap<String, u64>>,
+    /// Accepted mail is on the disk before its sender is told.
+    flush: Arc<crate::mail_flush::MailFlush>,
     /// Held by the one session that saves before a first mail; the others wait and share it.
     first_mail: tokio::sync::Mutex<()>,
     /// New mailboxes since the start.
@@ -606,6 +670,8 @@ pub struct MailboxService {
     pub counters: MailCounters,
     /// `[endpoint.trace]`, when on.
     trace: Option<crate::trace::Trace>,
+    /// Goes up when a person removed a device: sessions look whether they are that device's.
+    removals: std::sync::atomic::AtomicU64,
     /// Online status without sessions (`presence_beat`, nokor #155), in memory only.
     beats: Mutex<veasna_mailbox::status::Beats>,
     /// Escalating blocks for senders that flood beats or status questions.
@@ -683,6 +749,14 @@ impl MailboxService {
                 )
             })?;
         store.intro_issuers = cfg.intro_issuers.iter().filter_map(|k| mhex::key32(k)).collect();
+        // Before the folder is read: what a power cut took from it comes back from the journal.
+        let (flush, did) = crate::mail_flush::MailFlush::open(&cfg.mail_dir(), |id| store.had_mail(id));
+        if did.restored > 0 {
+            tracing::info!(
+                files = did.restored,
+                "mailbox envelopes: written back from the journal"
+            );
+        }
         // Envelopes on disk, only their index in memory (nokor-im/nokor#236).
         match store.open_spool(cfg.mail_dir(), now_ms()) {
             Ok(did) if did != Default::default() => {
@@ -733,9 +807,11 @@ impl MailboxService {
             signer: SeedSigner(key.to_bytes()),
             relay_id: *key.public().as_bytes(),
             assist: cfg.assist,
+            extra: DelegateExtra::new(&cfg.delegate_limits),
             db,
             save_lock: Mutex::new(()),
             unsaved: Mutex::new(Default::default()),
+            flush: Arc::new(flush),
             first_mail: tokio::sync::Mutex::new(()),
             registrations: Default::default(),
             public_url: public_url.to_string(),
@@ -743,6 +819,7 @@ impl MailboxService {
             mesh,
             counters: MailCounters::default(),
             trace: None,
+            removals: std::sync::atomic::AtomicU64::new(0),
             beats: Mutex::new(Default::default()),
             penalty: Mutex::new(Default::default()),
             status_cache: Mutex::new(std::collections::HashMap::new()),
@@ -954,6 +1031,49 @@ impl MailboxService {
         }
     }
 
+    /// Takes one question from the share of a delegated mailbox, once the asking endpoint's own limit
+    /// is spent.
+    fn allow_extra(
+        &self,
+        x: &Extra,
+        delegated: &HashSet<String>,
+        sender: &str,
+        ip: Option<std::net::IpAddr>,
+        now: i64,
+    ) -> bool {
+        // Without an address, everybody shares one limit.
+        let ip = ip.map_or("?".into(), network_of);
+        let real: Vec<&String> = {
+            let s = self.lock();
+            delegated
+                .iter()
+                .filter(|t| s.in_real_use(t, self.extra.real_use_ms, now))
+                .collect()
+        };
+        let mut b = self.beats();
+        !real.is_empty()
+            && b.allow(&format!("{}:ep:{sender}", x.name), x.endpoint, now)
+            && b.allow(&format!("{}:ip:{ip}", x.name), x.ip, now)
+            && real
+                .iter()
+                .any(|t| b.allow(&format!("{}:box:{t}", x.name), x.mailbox, now))
+    }
+
+    /// What this endpoint may ask a minute with these mailboxes delegated to it.
+    fn limits_with(&self, delegated: &HashSet<String>) -> (u32, u32) {
+        let now = now_ms();
+        let s = self.lock();
+        let n = delegated
+            .iter()
+            .filter(|t| s.in_real_use(t, self.extra.real_use_ms, now))
+            .count() as u32;
+        let more = |x: &Extra| n.saturating_mul(x.mailbox).min(x.endpoint).min(x.ip);
+        (
+            veasna_mailbox::status::STATUS_PER_MINUTE + more(&self.extra.status),
+            veasna_mailbox::presence::LOOKUPS_PER_MINUTE + more(&self.extra.lookups),
+        )
+    }
+
     /// Answers a `status` frame. A mesh relay asks its peers (`hops: 1`, never further) about
     /// people it has no better answer for, keeping each peer answer 30 s.
     async fn status(
@@ -961,6 +1081,7 @@ impl MailboxService {
         items: Vec<veasna_mailbox::status::StatusAsk>,
         hops: u8,
         own: &HashSet<String>,
+        delegated: &HashSet<String>,
         sender: &str,
         ip: Option<std::net::IpAddr>,
     ) -> serde_json::Value {
@@ -975,10 +1096,11 @@ impl MailboxService {
             return err("invalid", "at most 64 people a frame");
         }
         if !from_peer {
-            let mut b = self.beats();
             for _ in 0..items.len() {
-                if !b.allow(&format!("status:{sender}"), STATUS_PER_MINUTE, now) {
-                    drop(b);
+                let base = self
+                    .beats()
+                    .allow(&format!("status:{sender}"), STATUS_PER_MINUTE, now);
+                if !base && !self.allow_extra(&self.extra.status, delegated, sender, ip, now) {
                     self.strike(sender, ip, 1, now);
                     return err("rate_limited", "too many status questions; try again in a minute");
                 }
@@ -1050,6 +1172,7 @@ impl MailboxService {
     /// Answers a presence lookup. `own`: the mailbox was registered in this session (no pass
     /// needed). Contacts sign with their pass; a stranger, a bad signature or an unknown mailbox
     /// all get the same empty answer.
+    #[allow(clippy::too_many_arguments)]
     fn lookup(
         &self,
         mailbox: &str,
@@ -1058,6 +1181,8 @@ impl MailboxService {
         sig: &str,
         own: bool,
         asker: &str,
+        delegated: &HashSet<String>,
+        ip: Option<std::net::IpAddr>,
     ) -> serde_json::Value {
         let now = now_ms();
         let tag = mailbox.trim().to_lowercase();
@@ -1070,6 +1195,7 @@ impl MailboxService {
         };
         if !self.mesh_peers.contains(&asker.to_lowercase())
             && !self.presence().allow(&format!("ep:{asker}"), now)
+            && !self.allow_extra(&self.extra.lookups, delegated, asker, ip, now)
         {
             self.counters
                 .lookups_rate_limited
@@ -1272,6 +1398,7 @@ impl MailboxService {
             .map_err(|e| match e {
                 Refusal::PostQuantum => "this device registered with a post-quantum key before; sign with it",
                 Refusal::Blocked => "this account may not use this relay's mailbox",
+                Refusal::Removed => "this device was removed by its owner",
                 _ => "this relay holds as many mailboxes as it can",
             })?;
         if r.new {
@@ -1291,6 +1418,31 @@ impl MailboxService {
             secured: r.secured,
             passes: r.passes,
         })
+    }
+
+    /// Puts accepted mail on the disk before the sender hears "stored". When the disk doesn't take it,
+    /// the sender is told that it wasn't stored, and leaves it again later or elsewhere.
+    ///
+    /// `duplicate` also tells a sender that the mail is here, so it waits for the disk too: the first
+    /// copy may still be on its way there, or have failed.
+    async fn flush_accepted(&self, items: &mut [PutItem]) {
+        let here = |i: &PutItem| i.ok || i.reason == Refusal::Duplicate.as_str();
+        let files = {
+            let s = self.lock();
+            items
+                .iter()
+                .filter(|i| here(i))
+                .filter_map(|i| s.mail_file(&i.id))
+                .collect()
+        };
+        if self.flush.flush(files).await {
+            return;
+        }
+        for i in items.iter_mut().filter(|i| here(i)) {
+            i.ok = false;
+            i.reason = Refusal::Full.as_str().into();
+            i.stamp = None;
+        }
     }
 
     fn put(
@@ -1480,6 +1632,66 @@ impl MailboxService {
             });
         }
         out
+    }
+
+    /// Takes settings documents that devices signed, handed over by any session: one result each.
+    fn signed_settings(
+        &self,
+        items: &[veasna_mailbox::settings::SignedSettings],
+        sender: &str,
+        ip: Option<std::net::IpAddr>,
+    ) -> Vec<veasna_mailbox::settings::SettingsResult> {
+        use veasna_mailbox::settings::{SettingsResult, check};
+        let now = now_ms();
+        let relay_id = veasna_mailbox::StampSigner::holder_public(&self.signer);
+        let one = |item| {
+            let s = check(item, &relay_id, now).map_err(|e| (e, 0))?;
+            let r = self.take_settings(&s, now);
+            let held = self.lock().settings_at(&s.tag, &s.device);
+            r.map(|()| held).map_err(|e| (e, held))
+        };
+        let mut out = Vec::new();
+        for item in items {
+            let (result, at_ms) = match one(item) {
+                Ok(at) => ("ok", at),
+                Err((e, at)) => {
+                    self.counters.note_refusal(&format!("settings_{}", e.as_str()));
+                    if e.is_abuse() {
+                        self.strike(sender, ip, 1, now);
+                    }
+                    (e.as_str(), at)
+                }
+            };
+            out.push(SettingsResult {
+                result: result.into(),
+                now_ms: now,
+                at_ms,
+            });
+        }
+        out
+    }
+
+    fn take_settings(
+        &self,
+        s: &veasna_mailbox::settings::Checked,
+        now: i64,
+    ) -> std::result::Result<(), veasna_mailbox::settings::SettingsRefusal> {
+        use veasna_mailbox::settings;
+        if !self
+            .beats()
+            .allow(&format!("settings:{}", s.tag), settings::PER_MINUTE, now)
+        {
+            return Err(settings::SettingsRefusal::Busy);
+        }
+        let new_wake = self.lock().take_settings(s, now)?;
+        if !s.removed.is_empty() {
+            self.removals.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        // This version wakes no phones, and says so.
+        match s.doc.wake.as_ref().filter(|_| new_wake) {
+            Some(w) if !w.code.trim().is_empty() => Err(settings::SettingsRefusal::Wake),
+            _ => Ok(()),
+        }
     }
 
     /// The mailboxes among `items` that have mail after their `since_seq`.
@@ -1710,7 +1922,8 @@ async fn serve_session(
     let mut traced = false;
     let mut own: HashSet<String> = HashSet::new();
     // The device that registered each of `own` (presence announces it).
-    let mut own_dev: std::collections::HashMap<String, [u8; 32]> = std::collections::HashMap::new();
+    let mut own_dev = std::collections::HashMap::<String, [u8; 32]>::new();
+    let mut removals_seen = 0;
     let mut announced = false;
     // `delegate`: mailboxes another device let this endpoint watch (fetch, wait, ack only).
     let mut delegated: HashSet<String> = HashSet::new();
@@ -1743,6 +1956,16 @@ async fn serve_session(
                 None => return Ok(()),
             },
         };
+        // A device its person removed has no session here any more.
+        if let Some(mb) = mailbox.filter(|_| !own_dev.is_empty()) {
+            let n = mb.removals.load(std::sync::atomic::Ordering::Relaxed);
+            if n != std::mem::replace(&mut removals_seen, n) {
+                let gone = |(m, d): (&String, &[u8; 32])| mb.lock().is_removed(m, &hex(d));
+                if own_dev.iter().any(gone) {
+                    bail!("this device was removed by its owner");
+                }
+            }
+        }
         // Presence (nokor #22): a session that announced is alive while it talks.
         if announced && let Some(mb) = mailbox {
             let now = now_ms();
@@ -1913,9 +2136,9 @@ async fn serve_session(
                         intros,
                     } => {
                         mb.save_new_mailboxes(&envelopes).await;
-                        serde_json::to_value(MailboxFrame::PutResult {
-                            items: mb.put(envelopes, passes, intros, &sender, level, traced),
-                        })?
+                        let mut items = mb.put(envelopes, passes, intros, &sender, level, traced);
+                        mb.flush_accepted(&mut items).await;
+                        serde_json::to_value(MailboxFrame::PutResult { items })?
                     }
                     f @ (MailboxFrame::IntroTicket { .. }
                     | MailboxFrame::IntroOpen { .. }
@@ -1992,7 +2215,24 @@ async fn serve_session(
                             if refused > 0 {
                                 mb.strike(&sender, ctx.client_ip, refused, now);
                             }
-                            serde_json::to_value(MailboxFrame::Delegated { results })?
+                            {
+                                let (status_per_minute, lookups_per_minute) = mb.limits_with(&delegated);
+                                serde_json::to_value(MailboxFrame::Delegated {
+                                    results,
+                                    status_per_minute,
+                                    lookups_per_minute,
+                                })?
+                            }
+                        }
+                    }
+                    MailboxFrame::SettingsPut { items } => {
+                        if mb.flood_blocked(&sender, ctx.client_ip, now_ms()) {
+                            err("blocked", "too many refused frames; try again later")
+                        } else if items.len() > veasna_mailbox::settings::MAX_PER_FRAME {
+                            err("invalid", "at most 8 documents a frame")
+                        } else {
+                            let results = mb.signed_settings(&items, &sender, ctx.client_ip);
+                            serde_json::to_value(MailboxFrame::SettingsOk { results })?
                         }
                     }
                     MailboxFrame::Watch { items, wait_ms } => {
@@ -2065,7 +2305,16 @@ async fn serve_session(
                         hops,
                     } => {
                         let is_own = own.contains(&m.trim().to_lowercase());
-                        let local = mb.lookup(&m, at_ms, &pass_pub, &sig, is_own, &sender);
+                        let local = mb.lookup(
+                            &m,
+                            at_ms,
+                            &pass_pub,
+                            &sig,
+                            is_own,
+                            &sender,
+                            &delegated,
+                            ctx.client_ip,
+                        );
                         if hops == 0 && !is_own {
                             mb.lookup_mesh(local, &m, at_ms, &pass_pub, &sig).await
                         } else {
@@ -2083,7 +2332,8 @@ async fn serve_session(
                         mb.take_beats(&items, &via, &sender, ctx.client_ip)
                     }
                     MailboxFrame::Status { items, hops } => {
-                        mb.status(items, hops, &own, &sender, ctx.client_ip).await
+                        mb.status(items, hops, &own, &delegated, &sender, ctx.client_ip)
+                            .await
                     }
                     MailboxFrame::Stamps { ids } => {
                         let stamps = mb.lock().stamps(&ids);
@@ -2194,5 +2444,80 @@ impl KeepAlive {
             );
         }
         Ok(serde_json::from_value(v)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn limits_grow_only_with_mailboxes_in_real_use_and_end() {
+        use veasna_mailbox::{cert::sign_device_cert, verify_device_cert};
+        const DAY: i64 = 24 * 3_600_000;
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = crate::config::MailboxSection {
+            state_file: dir.path().join("mailbox.json"),
+            ..Default::default()
+        };
+        let mb = MailboxService::open(&cfg, &SecretKey::generate()).unwrap();
+        let now = now_ms();
+        // Registers a mailbox `since`, last used `seen`.
+        let mailbox = |n: u16, since: i64, seen: i64| {
+            let mut root = [7u8; 32];
+            root[..2].copy_from_slice(&n.to_be_bytes());
+            let cert = sign_device_cert(&root, &[1; 32], &[2; 32], 1, 0, 0);
+            let cert = verify_device_cert(&cert, now).unwrap();
+            // Used again after two hours, or it would be dropped as never used.
+            for at in [since, seen.min(since + 2 * 3_600_000), seen] {
+                mb.lock().register(&cert, None, false, at).unwrap();
+            }
+            mhex::encode(&veasna_mailbox::mailbox_tag(&cert.root_pub))
+        };
+        let ip = |n: u8| Some(std::net::IpAddr::from([10, 0, 0, n]));
+        let take = |boxes: &HashSet<String>, ep: &str, ip, at: i64| {
+            (0..5_000)
+                .take_while(|_| mb.allow_extra(&mb.extra.status, boxes, ep, ip, at))
+                .count() as u32
+        };
+        // Made up today, or made up long ago and never used again: they give nothing.
+        let mut fake: HashSet<String> = (0..200).map(|n| mailbox(n, now - DAY, now)).collect();
+        fake.extend((200..250).map(|n| mailbox(n, now - 20 * DAY, now - 20 * DAY)));
+        fake.insert("ab".repeat(32));
+        assert_eq!(take(&fake, "a", ip(1), now), 0);
+        assert_eq!(mb.limits_with(&fake), (120, 60));
+        // One share a minute for each real one, whoever asks.
+        let two: HashSet<String> = (300..302).map(|n| mailbox(n, now - 8 * DAY, now)).collect();
+        assert_eq!(mb.limits_with(&two), (180, 90));
+        assert_eq!(take(&two, "a", ip(1), now), 60);
+        assert_eq!(
+            take(&two, "b", ip(2), now),
+            0,
+            "the same mailboxes, another endpoint"
+        );
+        assert_eq!(take(&two, "a", ip(1), now + 60_000), 60);
+        // However many there are, an endpoint and an address have an end.
+        let many: HashSet<String> = (400..600).map(|n| mailbox(n, now - 8 * DAY, now)).collect();
+        assert_eq!(mb.limits_with(&many), (1_200, 600));
+        let at = now + 200_000;
+        let got: Vec<u32> = ["c", "d", "e"]
+            .iter()
+            .map(|ep| take(&many, ep, ip(3), at))
+            .collect();
+        assert_eq!(got, [1_080, 1_080, 0]);
+        // The relay's own settings count; with 0 for each mailbox everybody has the same limits.
+        let off = crate::config::DelegateLimits {
+            status_per_mailbox: 0,
+            lookups_per_mailbox: 0,
+            ..Default::default()
+        };
+        let mb = MailboxService {
+            extra: DelegateExtra::new(&off),
+            ..mb
+        };
+        assert_eq!(mb.limits_with(&many), (120, 60));
+        assert!(!mb.allow_extra(&mb.extra.status, &many, "f", ip(4), at));
+        let v6 = |last: u16| std::net::IpAddr::from([0x2001, 0xdb8, 1, 2, 3, 4, 5, last]);
+        assert_eq!(network_of(v6(1)), network_of(v6(2)));
     }
 }
