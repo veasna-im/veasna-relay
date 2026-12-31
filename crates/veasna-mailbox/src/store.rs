@@ -541,6 +541,11 @@ impl Mailboxes {
         Ok(true)
     }
 
+    /// The file that holds this envelope, when envelopes are kept on disk. For a caller that flushes it.
+    pub fn mail_file(&self, id: &str) -> Option<std::path::PathBuf> {
+        self.spool.as_ref().map(|sp| sp.path(id))
+    }
+
     /// Mailbox and number of each message taken back at the start (once): their owners may be asleep, and
     /// nobody told them before the crash.
     pub fn take_recovered(&mut self) -> Vec<(String, u64)> {
