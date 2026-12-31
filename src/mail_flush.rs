@@ -136,9 +136,10 @@ mod tests {
         let flush = MailFlush::default();
         assert!(flush.flush(Vec::new()).await);
         assert!(flush.flush(vec![root.path().join("aa/gone.json")]).await);
-        // A path through a file can't be opened, whoever runs the test.
+        // A folder can't be opened for writing on any system, whoever runs the test.
         let file = mail(root.path(), "aa.json");
-        let bad = file.join("under.json");
+        let bad = root.path().join("bb.json");
+        std::fs::create_dir(&bad).unwrap();
         assert!(!flush.flush(vec![bad]).await);
         assert!(flush.flush(vec![file]).await, "the next round isn't affected");
     }
