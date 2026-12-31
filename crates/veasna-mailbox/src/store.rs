@@ -799,6 +799,17 @@ impl Mailboxes {
         }
     }
 
+    /// Whether this mailbox is more than a name: registered here for a week, used after its first hour
+    /// and in the last two weeks, and no visitor's.
+    pub fn in_real_use(&self, tag: &str, now: i64) -> bool {
+        self.boxes.get(tag).is_some_and(|b| {
+            !b.visitor
+                && now - b.registered_ms >= crate::delegate::REAL_USE_AFTER_MS
+                && b.last_seen_ms - b.registered_ms >= FIRST_USE_MS
+                && now - b.last_seen_ms <= crate::status::STATUS_KEEP_MS
+        })
+    }
+
     /// Notes that a person was online now (written at most once a minute).
     pub fn note_online(&mut self, tag: &str, now: i64) {
         let key = tag.trim().to_lowercase();

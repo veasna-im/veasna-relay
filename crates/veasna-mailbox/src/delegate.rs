@@ -30,6 +30,19 @@ pub const MAX_PER_SESSION: usize = 1024;
 /// Most mailboxes in one `watch`.
 pub const MAX_WATCH: usize = 256;
 
+/// A delegate asks for many people from one endpoint, so its limits for status questions and lookups
+/// grow with the mailboxes delegated to it. Only a mailbox in real use counts
+/// ([`crate::Mailboxes::in_real_use`]), and it has one share a minute, however many delegates it names.
+pub const MAILBOX_STATUS_PER_MINUTE: u32 = 30;
+pub const MAILBOX_LOOKUPS_PER_MINUTE: u32 = 15;
+/// Most of that a minute for one endpoint, and for all endpoints of one address together.
+pub const MAX_EXTRA_STATUS: u32 = 1_080;
+pub const MAX_EXTRA_LOOKUPS: u32 = 540;
+pub const MAX_EXTRA_STATUS_PER_IP: u32 = 2_160;
+pub const MAX_EXTRA_LOOKUPS_PER_IP: u32 = 1_080;
+/// How long a mailbox must be registered here before it counts.
+pub const REAL_USE_AFTER_MS: i64 = 7 * 24 * 3_600_000;
+
 /// One delegation, as the delegate shows it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Delegation {

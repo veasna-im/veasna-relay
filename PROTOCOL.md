@@ -417,6 +417,17 @@ Rules:
 - **Nothing here can loop:** a delegate only reads mail and acknowledges it; the relay never sends
   mail anywhere on its own.
 
+**More questions for a delegate.** A delegate asks about the contacts of many people from one endpoint, so
+its limits for `status` (120 people a minute) and `lookup` (60) grow by 30 and 15 for each mailbox
+delegated in the session, up to 1,200 and 600. `delegated` says what applies now: `status_per_minute`,
+`lookups_per_minute` (absent: an older relay, 120 and 60).
+
+- Only mailboxes in real use count: registered here for 7 days, used after the first hour and in the last
+  14 days, not a visitor's. Registering many mailboxes gives nothing.
+- A mailbox has one share a minute, whichever endpoint uses it, so naming many delegates multiplies nothing.
+- All endpoints of one address (IPv6: one /64) together get at most 2,160 and 1,080 beyond their own limits.
+- Every question still needs the contact's pass, and the budget per pass (60 a minute) stays.
+
 ### Stickers (`stickers`)
 
 Offered with the mailbox unless the relay turns it off (`[endpoint.stickers] enabled = false`;

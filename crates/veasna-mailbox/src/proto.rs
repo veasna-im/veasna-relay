@@ -139,6 +139,11 @@ pub enum MailboxFrame {
     },
     Delegated {
         results: Vec<crate::delegate::DelegateResult>,
+        /// People this endpoint may ask about a minute now (`status`), and lookups. 0: an older relay.
+        #[serde(default)]
+        status_per_minute: u32,
+        #[serde(default)]
+        lookups_per_minute: u32,
     },
     /// `delegate` feature: waits up to `wait_ms` (≤ 25 s) until one of these mailboxes (registered
     /// or delegated in this session; at most 256) has mail after its `since_seq`.
