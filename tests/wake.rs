@@ -290,7 +290,7 @@ async fn a_delegate_says_which_device_got_the_mail() {
     let device = hex::encode(&veasna_mailbox::ed::public(&DEVICE));
     let got =
         |seq: u64| json!({"t": "wake_got", "items": [{"mailbox": tag(), "device": device, "seq": seq}]});
-    // Not for a device that didn't ask it to read.
+    // Not for a mailbox that wasn't delegated to it.
     let e = helper.request(&got(u64::MAX)).await.unwrap();
     assert_eq!((&e["t"], &e["taken"]), (&json!("wake_got_ok"), &json!(0)), "{e}");
     let now = std::time::SystemTime::now()

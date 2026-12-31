@@ -103,7 +103,7 @@ fn a_frozen_app_with_an_open_connection_is_woken() {
 fn a_phone_that_reads_through_a_delegate_is_not_woken_for_it() {
     let mut w = phone();
     let start = 10 * MINUTE;
-    w.helped(TAG, DEV, 1);
+    w.helped(TAG, 1);
     for i in 1..=100 {
         let now = start + i * MINUTE;
         message(&mut w, i as u64, now);
@@ -124,8 +124,10 @@ fn a_phone_that_reads_through_a_delegate_is_not_woken_for_it() {
     }
     // It got them after the wake: the pause is a minute again, not five.
     w.got(TAG, DEV, 102);
+    w.session_ended(1);
     message(&mut w, 103, now + 2 * MINUTE);
     assert_eq!(w.take_due(now + 2 * MINUTE + ONLINE_GRACE_MS).len(), 1);
+    assert!(w.helpers.is_empty());
 }
 
 /// Settles: a delegate that says the same again and again doesn't shorten the pauses of a phone that
@@ -134,8 +136,7 @@ fn a_phone_that_reads_through_a_delegate_is_not_woken_for_it() {
 fn the_same_report_again_does_not_wake_more_often() {
     let mut w = phone();
     let start = 10 * MINUTE;
-    w.helped(TAG, DEV, 1);
-    w.helped(TAG, "d2", 1);
+    w.helped(TAG, 1);
     w.got(TAG, DEV, 1);
     let mut wakes = 0;
     for i in 0..8640i64 {
@@ -150,18 +151,6 @@ fn the_same_report_again_does_not_wake_more_often() {
         }
     }
     assert!((20..=27).contains(&wakes), "{wakes} wakes in a day");
-}
-
-#[test]
-fn a_delegate_does_not_keep_an_old_code() {
-    let mut w = phone();
-    w.helped(TAG, DEV, 1);
-    message(&mut w, 5, KEEP_MS - 1);
-    w.prune(KEEP_MS);
-    assert_eq!(w.count(), 0);
-    assert!(w.take_due(KEEP_MS + MINUTE).is_empty());
-    w.session_ended(1);
-    assert!(w.devices.is_empty());
 }
 
 #[test]

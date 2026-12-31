@@ -520,7 +520,7 @@ waits, and the gateway sends an **empty** push; the app then opens a session her
 | relay → client | `{"t":"wake_state","mailbox":"…","on":true,"reason":""}` | `on: false` with `reason` `gateway` (not one of the operator's) or `invalid` |
 
 | delegate → relay | `{"t":"wake_got","items":[{"mailbox","device","seq"}]}` | These devices got all mail up to `seq` from the delegate (at most 64 items). Counts like the device's own `fetch` for the wakes below, and for nothing else |
-| relay → delegate | `{"t":"wake_got_ok","taken":1}` | How many items were taken: only devices whose delegation this session showed (*Delegations*) |
+| relay → delegate | `{"t":"wake_got_ok","taken":1}` | How many items were taken: only for mailboxes delegated in this session (*Delegations*). A delegation of one device is enough for all devices of the mailbox |
 
 `wake_set`: only for a mailbox that the device registered itself in this session (else `forbidden`), at most 20
 times in 10 minutes (else `rate_limited`). At most 4

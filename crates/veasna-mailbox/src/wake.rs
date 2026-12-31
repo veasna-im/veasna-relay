@@ -9,7 +9,7 @@
 //! wake due. A fetch, an acknowledgement, a sent wake or a renewed code never does, and mail that
 //! nobody fetches wakes ever more rarely.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -75,7 +75,7 @@ pub struct WakeGot {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct GotItem {
     pub mailbox: String,
-    /// The device's signing key (hex): one whose delegation this session showed.
+    /// The device's signing key (hex).
     pub device: String,
     /// It has all mail up to this number.
     pub seq: u64,
@@ -195,8 +195,6 @@ struct Device {
     sending: Option<u64>,
     /// Sessions the device has open.
     sessions: HashSet<u64>,
-    /// Sessions of delegates that read for the device.
-    helpers: HashSet<u64>,
 }
 
 /// Least time from one wake to the next, by how many the device hasn't answered.
@@ -216,6 +214,8 @@ pub struct Wakes {
     devices: BTreeMap<DeviceKey, Device>,
     /// Devices with mail to wake for.
     pending: BTreeSet<DeviceKey>,
+    /// Mailboxes that a delegate reads, with its sessions.
+    helpers: HashMap<String, HashSet<u64>>,
     dirty: bool,
 }
 
@@ -402,18 +402,20 @@ impl Wakes {
         self.devices.entry(key).or_default().sessions.insert(session);
     }
 
-    /// A delegate of the device showed its delegation in a session: a wake waits a moment, as for a
-    /// connected device, so that the delegate can hand the mail over first.
-    pub fn helped(&mut self, tag: &str, device: &str, session: u64) {
-        let key = (tag.to_string(), device.to_string());
-        self.devices.entry(key).or_default().helpers.insert(session);
+    /// A delegate showed its delegation for `tag` in a session: a wake for any device of the mailbox
+    /// waits a moment, as for a connected device, so that the delegate can hand the mail over first.
+    pub fn helped(&mut self, tag: &str, session: u64) {
+        self.helpers.entry(tag.to_string()).or_default().insert(session);
     }
 
     pub fn session_ended(&mut self, session: u64) {
         self.devices.retain(|_, d| {
             d.sessions.remove(&session);
-            d.helpers.remove(&session);
-            d.reg.is_some() || !d.sessions.is_empty() || !d.helpers.is_empty()
+            d.reg.is_some() || !d.sessions.is_empty()
+        });
+        self.helpers.retain(|_, s| {
+            s.remove(&session);
+            !s.is_empty()
         });
     }
 
@@ -511,7 +513,7 @@ impl Wakes {
             }
             d.last_wake_ms = d.last_wake_ms.min(now);
             let p = *p;
-            let connected = !d.sessions.is_empty() || !d.helpers.is_empty();
+            let connected = !d.sessions.is_empty() || self.helpers.contains_key(&key.0);
             let awake = connected && now - p.since_ms < ONLINE_GRACE_MS;
             if awake || now < p.ready_ms || now - d.last_wake_ms < gap_ms(d.unanswered) {
                 continue;
@@ -577,19 +579,15 @@ impl Wakes {
 
     /// Drops codes that weren't given again for [`KEEP_MS`].
     pub fn prune(&mut self, now: i64) {
-        // A delegate's session can last for months and doesn't keep the code of a phone that is gone.
-        let old = |d: &Device| {
-            d.sessions.is_empty() && d.reg.as_ref().is_some_and(|r| now - r.renewed_ms >= KEEP_MS)
-        };
-        let gone: Vec<DeviceKey> = (self.devices.iter())
-            .filter(|(_, d)| old(d))
-            .map(|(k, _)| k.clone())
-            .collect();
-        for k in &gone {
-            self.forget(k);
+        let before = self.devices.len();
+        self.devices.retain(|_, d| {
+            !d.sessions.is_empty() || d.reg.as_ref().is_some_and(|r| now - r.renewed_ms < KEEP_MS)
+        });
+        if self.devices.len() != before {
+            self.dirty = true;
+            let devices = &self.devices;
+            self.pending.retain(|k| devices.contains_key(k));
         }
-        self.devices
-            .retain(|_, d| d.reg.is_some() || !d.sessions.is_empty() || !d.helpers.is_empty());
     }
 }
 

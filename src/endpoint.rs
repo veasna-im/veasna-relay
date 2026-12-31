@@ -1794,7 +1794,7 @@ impl MailboxService {
         items: Vec<veasna_mailbox::delegate::Delegation>,
         shown_by: &[u8; 32],
         delegated: &mut HashSet<String>,
-        (helped, session): (&mut HashSet<(String, String)>, u64),
+        session: u64,
     ) -> Vec<veasna_mailbox::delegate::DelegateResult> {
         use veasna_mailbox::delegate::{
             DelegateRefusal, DelegateResult, MAX_PER_FRAME, MAX_PER_SESSION, check_token,
@@ -1813,10 +1813,8 @@ impl MailboxService {
             out.push(match r {
                 Ok(tag) if delegated.len() < MAX_PER_SESSION || delegated.contains(&tag) => {
                     delegated.insert(tag.clone());
-                    if let Some(w) = self.wake.as_ref().filter(|_| helped.len() < MAX_HELPED) {
-                        let device = d.device.trim().to_lowercase();
-                        w.rules().helped(&tag, &device, session);
-                        helped.insert((tag.clone(), device));
+                    if let Some(w) = &self.wake {
+                        w.rules().helped(&tag, session);
                     }
                     DelegateResult {
                         mailbox: tag,
@@ -2166,14 +2164,12 @@ type OwnDevices = std::collections::HashMap<String, [u8; 32]>;
 const MAX_WAKE_SETS: u32 = 20;
 const WAKE_SETS_PER: Duration = Duration::from_secs(600);
 
-/// Most devices a session may speak for in `wake_got`.
-const MAX_HELPED: usize = 4 * veasna_mailbox::delegate::MAX_PER_SESSION;
-
-/// Answers `wake_got`: what devices got from the delegate that reads for them. `helped`: those whose
-/// delegation it showed; others are left out.
+/// Answers `wake_got`: what devices got from the delegate that reads their mailbox. One device's
+/// delegation is enough to speak for all of the mailbox: the delegate may delete its mail as well.
+/// Other mailboxes are left out.
 fn wake_got(
     mailbox: Option<&MailboxService>,
-    helped: &HashSet<(String, String)>,
+    delegated: &HashSet<String>,
     v: serde_json::Value,
 ) -> serde_json::Value {
     use veasna_mailbox::wake::{MAX_GOT, WakeGot};
@@ -2188,9 +2184,10 @@ fn wake_got(
     let newest = mb.lock().newest_seq();
     let mut taken = 0;
     for i in got.items {
-        let key = (i.mailbox.trim().to_lowercase(), i.device.trim().to_lowercase());
-        if helped.contains(&key) {
-            w.rules().got(&key.0, &key.1, i.seq.min(newest));
+        let tag = i.mailbox.trim().to_lowercase();
+        if delegated.contains(&tag) {
+            w.rules()
+                .got(&tag, &i.device.trim().to_lowercase(), i.seq.min(newest));
             taken += 1;
         }
     }
@@ -2342,8 +2339,6 @@ async fn serve_session(
     let mut announced = false;
     // `delegate`: mailboxes another device let this endpoint watch (fetch, wait, ack only).
     let mut delegated: HashSet<String> = HashSet::new();
-    // The devices that let it, by mailbox (`wake_got`).
-    let mut helped: HashSet<(String, String)> = HashSet::new();
     let endpoint_id: [u8; 32] = *conn.remote_id().as_bytes();
     let mut rs = RepSession {
         peer: sender.clone(),
@@ -2512,7 +2507,7 @@ async fn serve_session(
                     && version >= proto::MAILBOX_VERSION
                     && v.get("t").and_then(|t| t.as_str()) == Some("wake_got") =>
             {
-                wake_got(mailbox.map(|m| &**m), &helped, v)
+                wake_got(mailbox.map(|m| &**m), &delegated, v)
             }
             Err(_)
                 if ctx.rendezvous.is_some()
@@ -2687,8 +2682,7 @@ async fn serve_session(
                         if mb.flood_blocked(&sender, ctx.client_ip, now) {
                             err("blocked", "too many refused frames; try again later")
                         } else {
-                            let results =
-                                mb.delegate(delegations, &endpoint_id, &mut delegated, (&mut helped, ctx.id));
+                            let results = mb.delegate(delegations, &endpoint_id, &mut delegated, ctx.id);
                             let refused = results.iter().filter(|r| !r.ok).count() as u32;
                             if refused > 0 {
                                 mb.strike(&sender, ctx.client_ip, refused, now);
