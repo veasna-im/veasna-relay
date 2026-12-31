@@ -76,7 +76,8 @@ fn logged(r: io::Result<()>, path: &Path) -> bool {
 }
 
 fn flush_file(file: &Path, dirs: &mut HashSet<PathBuf>) -> io::Result<()> {
-    match File::open(file) {
+    // Windows flushes only a file that is open for writing.
+    match File::options().write(true).open(file) {
         Ok(f) => f.sync_all()?,
         // Collected or replaced in the meantime.
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
