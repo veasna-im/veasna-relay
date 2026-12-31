@@ -274,6 +274,9 @@ impl EndpointHandle {
         }
         if let Some(m) = &self.mailbox {
             m.save();
+            // Nobody leaves mail any more: the envelope files reach the disk and no journal stays.
+            let flush = m.flush.clone();
+            let _ = tokio::task::spawn_blocking(move || flush.tidy(true)).await;
             if let Some(w) = &m.wake {
                 w.save_all();
             }
@@ -577,7 +580,14 @@ pub async fn spawn(
                     () = m.new_mailbox.notified() => true,
                 };
                 let m = m.clone();
-                let work = move || if early { m.save() } else { m.prune_and_save() };
+                let work = move || {
+                    if early {
+                        m.save();
+                    } else {
+                        m.prune_and_save();
+                        m.flush.tidy(false);
+                    }
+                };
                 if let Err(e) = tokio::task::spawn_blocking(work).await {
                     tracing::warn!("mailbox upkeep task failed: {e}");
                 }
@@ -651,7 +661,7 @@ pub struct MailboxService {
     /// Changed only while `store` is locked, or after a save.
     unsaved: Mutex<std::collections::HashMap<String, u64>>,
     /// Accepted mail is on the disk before its sender is told.
-    flush: crate::mail_flush::MailFlush,
+    flush: Arc<crate::mail_flush::MailFlush>,
     /// Held by the one session that saves before a first mail; the others wait and share it.
     first_mail: tokio::sync::Mutex<()>,
     /// New mailboxes since the start.
@@ -836,6 +846,14 @@ impl MailboxService {
                 )
             })?;
         store.intro_issuers = cfg.intro_issuers.iter().filter_map(|k| mhex::key32(k)).collect();
+        // Before the folder is read: what a power cut took from it comes back from the journal.
+        let (flush, did) = crate::mail_flush::MailFlush::open(&cfg.mail_dir(), |id| store.had_mail(id));
+        if did.restored > 0 {
+            tracing::info!(
+                files = did.restored,
+                "mailbox envelopes: written back from the journal"
+            );
+        }
         // Envelopes on disk, only their index in memory (nokor-im/nokor#236).
         match store.open_spool(cfg.mail_dir(), now_ms()) {
             Ok(did) if did != Default::default() => {
@@ -889,7 +907,7 @@ impl MailboxService {
             db,
             save_lock: Mutex::new(()),
             unsaved: Mutex::new(Default::default()),
-            flush: Default::default(),
+            flush: Arc::new(flush),
             first_mail: tokio::sync::Mutex::new(()),
             registrations: Default::default(),
             public_url: public_url.to_string(),

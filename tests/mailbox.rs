@@ -1202,6 +1202,54 @@ async fn a_killed_relay_keeps_accepted_mail_and_never_repeats_a_number() {
     assert_eq!(got, [4, 5]);
 }
 
+/// After a power cut the system may have written no envelope file at all, only the journal that was flushed
+/// before the sender heard "stored".
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_power_cut_takes_back_no_accepted_mail() {
+    let dir = tempfile::tempdir().unwrap();
+    let (relay, url, id) = start(dir.path()).await;
+    let (_c, mut s) = session(&relay, &url, 2).await;
+    let (tag, _) = register(&mut s, &id, 10).await;
+    for i in 1..=3 {
+        leave(&mut s, &tag, i).await;
+    }
+    let cut = killed_now(dir.path());
+    // The system started again: another run. Its envelope files are empty or gone.
+    for log in std::fs::read_dir(cut.path().join("mail.journal"))
+        .unwrap()
+        .flatten()
+    {
+        let mut bytes = std::fs::read(log.path()).unwrap();
+        let run = bytes.iter().position(|b| *b == b'\n').unwrap() + 1;
+        bytes[run..run + 8].copy_from_slice(b"formerly");
+        std::fs::write(log.path(), bytes).unwrap();
+    }
+    for i in 1..=3u8 {
+        let name = hex::encode(&[i; 32]);
+        let file = cut
+            .path()
+            .join("mail")
+            .join(&name[..2])
+            .join(format!("{name}.json"));
+        match i {
+            1 => std::fs::remove_file(file).unwrap(),
+            _ => std::fs::write(file, b"").unwrap(),
+        }
+    }
+    let (relay, url, id) = start(cut.path()).await;
+    let (_c, mut s) = session(&relay, &url, 2).await;
+    register(&mut s, &id, 10).await;
+    let mut got = fetch(&mut s, &tag, 0, &[]).await.0;
+    got.sort_unstable();
+    assert_eq!(got, [1, 2, 3]);
+    relay.shutdown().await;
+    let left = std::fs::read_dir(cut.path().join("mail.journal"))
+        .unwrap()
+        .count();
+    assert_eq!(left, 0, "a normal stop leaves no journal");
+}
+
 /// Three people register one after the other and get mail at once. After a crash mail is only kept for
 /// mailboxes in the saved index, so all must be in it before their first mail is accepted.
 #[cfg(unix)]
