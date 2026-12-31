@@ -139,6 +139,11 @@ pub enum MailboxFrame {
     },
     Delegated {
         results: Vec<crate::delegate::DelegateResult>,
+        /// People this endpoint may ask about a minute now (`status`), and lookups. 0: an older relay.
+        #[serde(default)]
+        status_per_minute: u32,
+        #[serde(default)]
+        lookups_per_minute: u32,
     },
     /// `signed_settings` feature: documents devices signed to change their mailbox's settings,
     /// handed over by any session ([`crate::settings`]). At most 8 a frame.

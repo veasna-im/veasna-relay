@@ -6,7 +6,10 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+- **Limits grow with delegated mailboxes**: an endpoint that looks after several people's mailboxes (`delegate`) may ask more status questions and lookups a minute: 30 and 15 more for each mailbox in real use, up to 1,200 and 600 for an endpoint, with a limit per address. The answer to `delegate` says what applies (PROTOCOL.md). The numbers are defaults of `[endpoint.mailbox.delegate_limits]` (an older version refuses to start with that section, so remove it before going back). Everybody else has the same limits as before.
+
 - **Signed settings** (`signed_settings`, PROTOCOL.md): a device can change who may leave it mail, who sees its status with a document it signed, handed over by any session, so it needs none of its own. The newest document counts, a removed device is refused, and whoever carries a document gains no right by it. The mailbox database gets optional fields only: an older version reads it and ignores them.
+
 - **Less idle work with reputation on**: the clean-up every 30 s checked the signature of every stored score stamp again. It now looks only at the time each runs out; the signature was checked or made here when the stamp was stored. No change to the files or the protocol.
 
 
