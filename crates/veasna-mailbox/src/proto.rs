@@ -145,6 +145,15 @@ pub enum MailboxFrame {
         #[serde(default)]
         lookups_per_minute: u32,
     },
+    /// `signed_settings` feature: documents devices signed to change their mailbox's settings,
+    /// handed over by any session ([`crate::settings`]). At most 8 a frame.
+    SettingsPut {
+        items: Vec<crate::settings::SignedSettings>,
+    },
+    /// One result per document, in order.
+    SettingsOk {
+        results: Vec<crate::settings::SettingsResult>,
+    },
     /// `delegate` feature: waits up to `wait_ms` (≤ 25 s) until one of these mailboxes (registered
     /// or delegated in this session; at most 256) has mail after its `since_seq`.
     Watch {

@@ -47,6 +47,13 @@ pub fn sign_register(seed: &[u8; 32], relay_id: &[u8; 32], challenge: &[u8; 32])
     )
 }
 
+/// A device's ML-DSA-65 signature over `msg` with context `ctx` (hex).
+pub fn sign(seed: &[u8; 32], msg: &[u8], ctx: &[u8]) -> String {
+    let sig = device_key(seed).sign_deterministic(msg, ctx);
+    sig.map(|s| crate::hex::encode(s.encode().as_slice()))
+        .unwrap_or_default()
+}
+
 /// Checks an ML-DSA-65 signature with context `ctx`.
 pub fn verify(pk: &[u8], msg: &[u8], ctx: &[u8], sig: &[u8]) -> bool {
     if pk.len() != PK_LEN || sig.len() != SIG_LEN {

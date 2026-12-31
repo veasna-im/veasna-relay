@@ -46,7 +46,7 @@ const REPLACE_MS: i64 = 3 * RENEW_MS;
 const RENEW_MS: i64 = 86_400_000;
 
 /// Client → relay: `wake_set` for a mailbox registered in this session. An empty `code` withdraws.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct WakeSet {
     pub mailbox: String,
     /// The gateway's address (`https://host`). The relay takes only gateways of its configuration.
