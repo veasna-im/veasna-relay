@@ -24,6 +24,7 @@ pub mod pq;
 pub mod presence;
 pub mod proto;
 pub mod reputation;
+pub mod settings;
 pub mod stamp;
 pub mod status;
 pub mod stickers;

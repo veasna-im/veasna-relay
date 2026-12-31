@@ -24,6 +24,7 @@ use crate::{
     hex,
     intro::{IntroRelease, IntroTicket, MailIntro, TICKET_TTL_MS},
     pass::MailPass,
+    settings::{Checked, MAX_REMOVED, REMOVED_KEEP_MS, SettingsRefusal},
     stamp::{StampEvent, StampSigner, TransitStamp},
 };
 
@@ -126,6 +127,8 @@ pub enum Refusal {
     IntroPending,
     /// The holder's admin blocked this account.
     Blocked,
+    /// The person removed this device ([`crate::settings`]).
+    Removed,
 }
 
 impl Refusal {
@@ -141,6 +144,7 @@ impl Refusal {
             Refusal::IntroLimit => "intro_limit",
             Refusal::IntroPending => "intro_pending",
             Refusal::Blocked => "blocked",
+            Refusal::Removed => "removed",
         }
     }
 }
@@ -177,6 +181,16 @@ pub struct Mailbox {
     /// `revoke_delegates`.
     #[serde(default, skip_serializing_if = "is_zero_i64")]
     pub delegations_from_ms: i64,
+    /// Signed settings ([`crate::settings`]): (`at_ms`, device) of the newest that set something for
+    /// the whole mailbox. A registration that did counts as the newest at its time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings_at: Option<(i64, String)>,
+    /// The same per device, for its wake-up.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub wake_at: HashMap<String, i64>,
+    /// Devices the person removed (signing key hex -> kept until, ms).
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub removed: HashMap<String, i64>,
 }
 
 fn is_zero_i64(v: &i64) -> bool {
@@ -255,6 +269,9 @@ const STAMP_KEEP_MS: i64 = 7 * DAY;
 /// above the saved one were given out already; far more than fit between two saves are skipped.
 /// Enough for 9 billion starts in a double (2^53) and 9 million million in an `i64`.
 const SEQ_SKIP: u64 = 1_000_000;
+
+/// Stands in for the device in [`Mailbox::settings_at`] after a registration; larger than any key.
+const REGISTERED: &str = "~";
 
 /// The store.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -799,6 +816,92 @@ impl Mailboxes {
         }
     }
 
+    /// Whether the person removed this device of theirs.
+    pub fn is_removed(&self, tag: &str, device: &str) -> bool {
+        self.boxes
+            .get(tag)
+            .is_some_and(|b| b.removed.contains_key(device))
+    }
+
+    /// The newest `at_ms` held for this mailbox's settings and this device's wake-up.
+    pub fn settings_at(&self, tag: &str, device: &str) -> i64 {
+        self.boxes.get(tag).map_or(0, |b| {
+            let all = b.settings_at.as_ref().map_or(0, |(at, _)| *at);
+            all.max(b.wake_at.get(device).copied().unwrap_or(0))
+        })
+    }
+
+    /// Takes a checked settings document ([`crate::settings`]). `Ok(true)`: its wake-up is newer
+    /// than what this device had, so the caller sets it.
+    pub fn take_settings(&mut self, s: &Checked, now: i64) -> Result<bool, SettingsRefusal> {
+        let max_passes = self.limits.max_passes;
+        if self.blocked_roots.contains(&hex::encode(&s.cert.root_pub)) {
+            return Err(SettingsRefusal::NotRegistered);
+        }
+        let b = self.boxes.get_mut(&s.tag).ok_or(SettingsRefusal::NotRegistered)?;
+        b.removed.retain(|_, until| *until > now);
+        if b.removed.contains_key(&s.device) {
+            return Err(SettingsRefusal::Removed);
+        }
+        let registered = b.devices.get(&s.device).copied();
+        let Some(registered) = registered.filter(|t| now - *t <= crate::status::STATUS_KEEP_MS) else {
+            return Err(SettingsRefusal::NotRegistered);
+        };
+        if b.pq_keys.get(&s.device).is_some_and(|k| !s.signed_by_pq(k)) {
+            return Err(SettingsRefusal::Invalid);
+        }
+        // Set while the relay's own clock was wrong: it must not block every later change.
+        let ahead = now + crate::settings::MAX_SKEW_MS;
+        b.settings_at = b.settings_at.take().filter(|(at, _)| *at <= ahead);
+        b.wake_at.retain(|_, at| *at <= ahead);
+        let registered = registered.min(now);
+        let new_notices: Vec<_> = s
+            .removed
+            .iter()
+            .filter(|d| !b.removed.contains_key(*d))
+            .cloned()
+            .collect();
+        if b.removed.len() + new_notices.len() > MAX_REMOVED {
+            return Err(SettingsRefusal::Busy);
+        }
+        let at = s.doc.at_ms;
+        let mut took = at > registered || !new_notices.is_empty();
+        // Never later than the relay's own time.
+        b.devices.insert(s.device.clone(), registered.max(at.min(now)));
+        b.last_seen_ms = b.last_seen_ms.max(at.min(now));
+        for d in new_notices {
+            b.devices.remove(&d);
+            b.wake_at.remove(&d);
+            b.removed.insert(d, now + REMOVED_KEEP_MS);
+        }
+        let mine = Some((at, s.device.clone()));
+        if (s.doc.passes.is_some() || s.doc.visibility.is_some()) && mine > b.settings_at {
+            if let Some(list) = &s.doc.passes {
+                b.secured = true;
+                b.passes = list
+                    .iter()
+                    .take(max_passes)
+                    .filter_map(|p| hex::key32(p))
+                    .collect();
+            }
+            if let Some(v) = &s.doc.visibility {
+                b.visibility = crate::status::Visibility::parse(v);
+            }
+            b.settings_at = mine;
+            took = true;
+        } else if s.doc.passes.is_some() || s.doc.visibility.is_some() {
+            took = false;
+        }
+        let wake = s.doc.wake.is_some() && b.wake_at.get(&s.device).is_none_or(|t| at > *t);
+        if wake {
+            b.wake_at.insert(s.device.clone(), at);
+            took = true;
+        }
+        self.changes.boxes.insert(s.tag.clone());
+        self.dirty = true;
+        if took { Ok(wake) } else { Err(SettingsRefusal::Old) }
+    }
+
     /// Notes that a person was online now (written at most once a minute).
     pub fn note_online(&mut self, tag: &str, now: i64) {
         let key = tag.trim().to_lowercase();
@@ -1005,6 +1108,9 @@ impl Mailboxes {
         }
         let tag = hex::encode(&mailbox_tag(&cert.root_pub));
         let dev = hex::encode(&cert.device_sign_pub);
+        if self.is_removed(&tag, &dev) {
+            return Err(Refusal::Removed);
+        }
         let pq_key = pq_key.map(|k| k.trim().to_lowercase());
         if let Some(pinned) = self.boxes.get(&tag).and_then(|b| b.pq_keys.get(&dev))
             && pq_key.as_deref() != Some(pinned.as_str())
@@ -1028,6 +1134,9 @@ impl Mailboxes {
             visibility: Default::default(),
             last_online_ms: 0,
             delegations_from_ms: 0,
+            settings_at: None,
+            wake_at: HashMap::new(),
+            removed: HashMap::new(),
         });
         b.last_seen_ms = now;
         if b.devices.len() < 64 || b.devices.contains_key(&dev) {
@@ -1050,6 +1159,7 @@ impl Mailboxes {
                 .take(max_passes)
                 .filter_map(|p| hex::key32(p))
                 .collect();
+            b.settings_at = Some((now, REGISTERED.into()));
         }
         let b = &self.boxes[&tag];
         let r = Registered {
