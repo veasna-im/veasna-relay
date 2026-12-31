@@ -100,6 +100,7 @@ pub fn features(mailbox: bool, assist: bool, rendezvous: bool) -> Vec<String> {
         f.push("presence_beat".into());
         f.push("presence_status".into());
         f.push("delegate".into());
+        f.push("signed_settings".into());
         if assist {
             f.push("assist".into());
         }
@@ -606,6 +607,8 @@ pub struct MailboxService {
     pub counters: MailCounters,
     /// `[endpoint.trace]`, when on.
     trace: Option<crate::trace::Trace>,
+    /// Goes up when a person removed a device: sessions look whether they are that device's.
+    removals: std::sync::atomic::AtomicU64,
     /// Online status without sessions (`presence_beat`, nokor #155), in memory only.
     beats: Mutex<veasna_mailbox::status::Beats>,
     /// Escalating blocks for senders that flood beats or status questions.
@@ -743,6 +746,7 @@ impl MailboxService {
             mesh,
             counters: MailCounters::default(),
             trace: None,
+            removals: std::sync::atomic::AtomicU64::new(0),
             beats: Mutex::new(Default::default()),
             penalty: Mutex::new(Default::default()),
             status_cache: Mutex::new(std::collections::HashMap::new()),
@@ -1272,6 +1276,7 @@ impl MailboxService {
             .map_err(|e| match e {
                 Refusal::PostQuantum => "this device registered with a post-quantum key before; sign with it",
                 Refusal::Blocked => "this account may not use this relay's mailbox",
+                Refusal::Removed => "this device was removed by its owner",
                 _ => "this relay holds as many mailboxes as it can",
             })?;
         if r.new {
@@ -1480,6 +1485,66 @@ impl MailboxService {
             });
         }
         out
+    }
+
+    /// Takes settings documents that devices signed, handed over by any session: one result each.
+    fn signed_settings(
+        &self,
+        items: &[veasna_mailbox::settings::SignedSettings],
+        sender: &str,
+        ip: Option<std::net::IpAddr>,
+    ) -> Vec<veasna_mailbox::settings::SettingsResult> {
+        use veasna_mailbox::settings::{SettingsResult, check};
+        let now = now_ms();
+        let relay_id = veasna_mailbox::StampSigner::holder_public(&self.signer);
+        let one = |item| {
+            let s = check(item, &relay_id, now).map_err(|e| (e, 0))?;
+            let r = self.take_settings(&s, now);
+            let held = self.lock().settings_at(&s.tag, &s.device);
+            r.map(|()| held).map_err(|e| (e, held))
+        };
+        let mut out = Vec::new();
+        for item in items {
+            let (result, at_ms) = match one(item) {
+                Ok(at) => ("ok", at),
+                Err((e, at)) => {
+                    self.counters.note_refusal(&format!("settings_{}", e.as_str()));
+                    if e.is_abuse() {
+                        self.strike(sender, ip, 1, now);
+                    }
+                    (e.as_str(), at)
+                }
+            };
+            out.push(SettingsResult {
+                result: result.into(),
+                now_ms: now,
+                at_ms,
+            });
+        }
+        out
+    }
+
+    fn take_settings(
+        &self,
+        s: &veasna_mailbox::settings::Checked,
+        now: i64,
+    ) -> std::result::Result<(), veasna_mailbox::settings::SettingsRefusal> {
+        use veasna_mailbox::settings;
+        if !self
+            .beats()
+            .allow(&format!("settings:{}", s.tag), settings::PER_MINUTE, now)
+        {
+            return Err(settings::SettingsRefusal::Busy);
+        }
+        let new_wake = self.lock().take_settings(s, now)?;
+        if !s.removed.is_empty() {
+            self.removals.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        // This version wakes no phones, and says so.
+        match s.doc.wake.as_ref().filter(|_| new_wake) {
+            Some(w) if !w.code.trim().is_empty() => Err(settings::SettingsRefusal::Wake),
+            _ => Ok(()),
+        }
     }
 
     /// The mailboxes among `items` that have mail after their `since_seq`.
@@ -1710,7 +1775,8 @@ async fn serve_session(
     let mut traced = false;
     let mut own: HashSet<String> = HashSet::new();
     // The device that registered each of `own` (presence announces it).
-    let mut own_dev: std::collections::HashMap<String, [u8; 32]> = std::collections::HashMap::new();
+    let mut own_dev = std::collections::HashMap::<String, [u8; 32]>::new();
+    let mut removals_seen = 0;
     let mut announced = false;
     // `delegate`: mailboxes another device let this endpoint watch (fetch, wait, ack only).
     let mut delegated: HashSet<String> = HashSet::new();
@@ -1743,6 +1809,16 @@ async fn serve_session(
                 None => return Ok(()),
             },
         };
+        // A device its person removed has no session here any more.
+        if let Some(mb) = mailbox.filter(|_| !own_dev.is_empty()) {
+            let n = mb.removals.load(std::sync::atomic::Ordering::Relaxed);
+            if n != std::mem::replace(&mut removals_seen, n) {
+                let gone = |(m, d): (&String, &[u8; 32])| mb.lock().is_removed(m, &hex(d));
+                if own_dev.iter().any(gone) {
+                    bail!("this device was removed by its owner");
+                }
+            }
+        }
         // Presence (nokor #22): a session that announced is alive while it talks.
         if announced && let Some(mb) = mailbox {
             let now = now_ms();
@@ -1993,6 +2069,16 @@ async fn serve_session(
                                 mb.strike(&sender, ctx.client_ip, refused, now);
                             }
                             serde_json::to_value(MailboxFrame::Delegated { results })?
+                        }
+                    }
+                    MailboxFrame::SettingsPut { items } => {
+                        if mb.flood_blocked(&sender, ctx.client_ip, now_ms()) {
+                            err("blocked", "too many refused frames; try again later")
+                        } else if items.len() > veasna_mailbox::settings::MAX_PER_FRAME {
+                            err("invalid", "at most 8 documents a frame")
+                        } else {
+                            let results = mb.signed_settings(&items, &sender, ctx.client_ip);
+                            serde_json::to_value(MailboxFrame::SettingsOk { results })?
                         }
                     }
                     MailboxFrame::Watch { items, wait_ms } => {
