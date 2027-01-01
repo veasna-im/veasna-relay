@@ -9,7 +9,7 @@
 //! wake due. A fetch, an acknowledgement, a sent wake or a renewed code never does, and mail that
 //! nobody fetches wakes ever more rarely.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -18,6 +18,10 @@ use crate::hex;
 
 /// Name in the `welcome` features.
 pub const FEATURE: &str = "push_wake";
+/// Name in the `welcome` features: a delegate may say what a device got from it ([`WakeGot`]).
+pub const GOT_FEATURE: &str = "wake_got";
+/// Most items in one `wake_got`.
+pub const MAX_GOT: usize = 64;
 /// Signature domain of a wake request.
 pub const WAKE_DOMAIN: &[u8] = b"veasna-wake-v1\0";
 /// Most codes in one request to a gateway.
@@ -58,6 +62,23 @@ pub struct WakeSet {
     /// Public halves of the contact passes whose messages may wake (muted contacts are left out).
     #[serde(default)]
     pub passes: Vec<String>,
+}
+
+/// Delegate → relay: `wake_got`, what devices of the mailboxes delegated in this session got from it.
+/// The delegate's own reading and acknowledging say nothing about a device: a computer may have the
+/// mail while the phone sleeps.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct WakeGot {
+    pub items: Vec<GotItem>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct GotItem {
+    pub mailbox: String,
+    /// The device's signing key (hex).
+    pub device: String,
+    /// It has all mail up to this number.
+    pub seq: u64,
 }
 
 /// Relay → gateway (`POST {gateway}/push/v1/wake`).
@@ -193,6 +214,8 @@ pub struct Wakes {
     devices: BTreeMap<DeviceKey, Device>,
     /// Devices with mail to wake for.
     pending: BTreeSet<DeviceKey>,
+    /// Mailboxes that a delegate reads, with its sessions.
+    helpers: HashMap<String, HashSet<u64>>,
     dirty: bool,
 }
 
@@ -379,10 +402,20 @@ impl Wakes {
         self.devices.entry(key).or_default().sessions.insert(session);
     }
 
+    /// A delegate showed its delegation for `tag` in a session: a wake for any device of the mailbox
+    /// waits a moment, as for a connected device, so that the delegate can hand the mail over first.
+    pub fn helped(&mut self, tag: &str, session: u64) {
+        self.helpers.entry(tag.to_string()).or_default().insert(session);
+    }
+
     pub fn session_ended(&mut self, session: u64) {
         self.devices.retain(|_, d| {
             d.sessions.remove(&session);
             d.reg.is_some() || !d.sessions.is_empty()
+        });
+        self.helpers.retain(|_, s| {
+            s.remove(&session);
+            !s.is_empty()
         });
     }
 
@@ -399,6 +432,15 @@ impl Wakes {
             d.pending = None;
             self.pending.remove(&key);
             self.dirty |= std::mem::take(&mut d.waiting);
+        }
+    }
+
+    /// A delegate says that the device got everything up to `seq` from it. Only news counts: the same
+    /// again must not end the pauses of a phone that doesn't answer.
+    pub fn got(&mut self, tag: &str, device: &str, seq: u64) {
+        let key = (tag.to_string(), device.to_string());
+        if self.devices.get(&key).is_some_and(|d| seq > d.seen_seq) {
+            self.fetched(tag, device, seq);
         }
     }
 
@@ -471,7 +513,8 @@ impl Wakes {
             }
             d.last_wake_ms = d.last_wake_ms.min(now);
             let p = *p;
-            let awake = !d.sessions.is_empty() && now - p.since_ms < ONLINE_GRACE_MS;
+            let connected = !d.sessions.is_empty() || self.helpers.contains_key(&key.0);
+            let awake = connected && now - p.since_ms < ONLINE_GRACE_MS;
             if awake || now < p.ready_ms || now - d.last_wake_ms < gap_ms(d.unanswered) {
                 continue;
             }

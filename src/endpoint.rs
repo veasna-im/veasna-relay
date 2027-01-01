@@ -1794,6 +1794,7 @@ impl MailboxService {
         items: Vec<veasna_mailbox::delegate::Delegation>,
         shown_by: &[u8; 32],
         delegated: &mut HashSet<String>,
+        session: u64,
     ) -> Vec<veasna_mailbox::delegate::DelegateResult> {
         use veasna_mailbox::delegate::{
             DelegateRefusal, DelegateResult, MAX_PER_FRAME, MAX_PER_SESSION, check_token,
@@ -1812,6 +1813,9 @@ impl MailboxService {
             out.push(match r {
                 Ok(tag) if delegated.len() < MAX_PER_SESSION || delegated.contains(&tag) => {
                     delegated.insert(tag.clone());
+                    if let Some(w) = &self.wake {
+                        w.rules().helped(&tag, session);
+                    }
                     DelegateResult {
                         mailbox: tag,
                         ok: true,
@@ -2160,6 +2164,36 @@ type OwnDevices = std::collections::HashMap<String, [u8; 32]>;
 const MAX_WAKE_SETS: u32 = 20;
 const WAKE_SETS_PER: Duration = Duration::from_secs(600);
 
+/// Answers `wake_got`: what devices got from the delegate that reads their mailbox. One device's
+/// delegation is enough to speak for all of the mailbox: the delegate may delete its mail as well.
+/// Other mailboxes are left out.
+fn wake_got(
+    mailbox: Option<&MailboxService>,
+    delegated: &HashSet<String>,
+    v: serde_json::Value,
+) -> serde_json::Value {
+    use veasna_mailbox::wake::{MAX_GOT, WakeGot};
+    let Some((mb, w)) = mailbox.and_then(|m| Some((m, m.wake.as_ref()?))) else {
+        return err("forbidden", "no wake-ups here");
+    };
+    let got = match serde_json::from_value::<WakeGot>(v) {
+        Ok(g) if g.items.len() <= MAX_GOT => g,
+        _ => return err("invalid", "bad wake_got frame"),
+    };
+    // Nobody has mail that hasn't come yet.
+    let newest = mb.lock().newest_seq();
+    let mut taken = 0;
+    for i in got.items {
+        let tag = i.mailbox.trim().to_lowercase();
+        if delegated.contains(&tag) {
+            w.rules()
+                .got(&tag, &i.device.trim().to_lowercase(), i.seq.min(newest));
+            taken += 1;
+        }
+    }
+    serde_json::json!({"t": "wake_got_ok", "taken": taken})
+}
+
 /// Answers `wake_set` (wake-ups, `[endpoint.wake]`). `sent`: how many since when, in this session.
 fn wake_frame(
     mailbox: Option<&MailboxService>,
@@ -2398,6 +2432,7 @@ async fn serve_session(
                     }
                     if mailbox.is_some_and(|m| m.wake.is_some()) && version >= proto::MAILBOX_VERSION {
                         f.push(veasna_mailbox::wake::FEATURE.into());
+                        f.push(veasna_mailbox::wake::GOT_FEATURE.into());
                     }
                     serde_json::to_value(Frame::Welcome {
                         v: version,
@@ -2466,6 +2501,13 @@ async fn serve_session(
                     && v.get("t").and_then(|t| t.as_str()) == Some("wake_set") =>
             {
                 wake_frame(mailbox.map(|m| &**m), &own_dev, &mut wake_sets, v)
+            }
+            Err(_)
+                if mailbox.is_some_and(|m| m.wake.is_some())
+                    && version >= proto::MAILBOX_VERSION
+                    && v.get("t").and_then(|t| t.as_str()) == Some("wake_got") =>
+            {
+                wake_got(mailbox.map(|m| &**m), &delegated, v)
             }
             Err(_)
                 if ctx.rendezvous.is_some()
@@ -2640,7 +2682,7 @@ async fn serve_session(
                         if mb.flood_blocked(&sender, ctx.client_ip, now) {
                             err("blocked", "too many refused frames; try again later")
                         } else {
-                            let results = mb.delegate(delegations, &endpoint_id, &mut delegated);
+                            let results = mb.delegate(delegations, &endpoint_id, &mut delegated, ctx.id);
                             let refused = results.iter().filter(|r| !r.ok).count() as u32;
                             if refused > 0 {
                                 mb.strike(&sender, ctx.client_ip, refused, now);

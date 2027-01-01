@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+- **Fewer needless wake-ups** (`wake_got`, PROTOCOL.md): a phone that reads its mail through a delegate was woken for mail it already had, and later wakes came ever more rarely. The delegate can now say which device got the mail. Only with `[endpoint.wake]` on; other clients see no change.
+
 - **Limits grow with delegated mailboxes**: an endpoint that looks after several people's mailboxes (`delegate`) may ask more status questions and lookups a minute: 30 and 15 more for each mailbox in real use, up to 1,200 and 600 for an endpoint, with a limit per address. The answer to `delegate` says what applies (PROTOCOL.md). The numbers are defaults of `[endpoint.mailbox.delegate_limits]` (an older version refuses to start with that section, so remove it before going back). Everybody else has the same limits as before.
 
 - **Less idle work with reputation on**: the clean-up every 30 s checked the signature of every stored score stamp again. It now looks only at the time each runs out; the signature was checked or made here when the stamp was stored. No change to the files or the protocol.
